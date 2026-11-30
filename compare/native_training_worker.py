@@ -88,8 +88,11 @@ def run(config, resume=False):
         step, start, history = 0, 1, []
         if resume and last_file.exists():
             saved = torch.load(last_file, map_location='cpu', weights_only=False)
-            if saved['config'] != config or saved['sources'] != sources:
+            if saved['config'] != config:
                 raise ValueError('Resume code/config differs from checkpoint')
+            if saved['sources'] != sources:
+                from upgrade_native_io import verify_resume_sources
+                verify_resume_sources(saved, sources)
             adapter.net.load_state_dict(saved['model'], strict=True)
             adapter.optimizer.load_state_dict(saved['optimizer'])
             adapter.scheduler.load_state_dict(saved['scheduler'])
@@ -105,19 +108,25 @@ def run(config, resume=False):
             parameter_count=sum(p.numel() for p in adapter.net.parameters()),
             native_arguments=vars(adapter.args), training_patches=len(dataset),
             selection='fixed_final_epoch_no_validation_or_test_selection',
-            loader='lazy H5; original method Dataset.__getitem__; num_workers=0'))
+            loader='lazy H5 / verified read-only mmap; original Dataset.__getitem__; num_workers=0',
+            read_cache=getattr(dataset, 'io_report', {})))
         probe_sample = None
         with (destination/'training.jsonl').open('a', encoding='utf-8') as log:
             for epoch in range(start, config['epochs']+1):
                 dataset.epoch = epoch
                 generator.manual_seed(stable_seed(config['model_seed'], 'native-shuffle', epoch))
                 sums, examples = {}, 0
+                data_wait, batch_work = 0., 0.
                 started = time.monotonic()
+                ready = started
                 for index, batch in enumerate(loader):
+                    batch_started = time.monotonic()
+                    data_wait += batch_started-ready
                     if probe_sample is None:
                         probe_sample = {k: v[:2].clone() for k, v in batch.items()}
                     failure_phase = 'training_batch'
                     result = adapter.train_batch(batch, step, epoch)
+                    batch_work += time.monotonic()-batch_started
                     if not all(np.isfinite(v) for v in result.values()):
                         raise FloatingPointError('Nonfinite native training metric')
                     amount = len(batch['input'])
@@ -130,14 +139,21 @@ def run(config, resume=False):
                         log.write(__import__('json').dumps(record)+'\n')
                         log.flush()
                         print(record, flush=True)
+                    ready = time.monotonic()
                 adapter.epoch_end()
                 failure_phase = 'distance_probe'
                 probe = gradient_probe(adapter, probe_sample, config['model_seed'])
                 row = dict(epoch=epoch, global_step=step, mean_loss=sums.get('total_loss', sums.get('total'))/examples,
-                           seconds=time.monotonic()-started, **probe)
+                           seconds=time.monotonic()-started, data_wait_seconds=data_wait,
+                           train_batch_seconds=batch_work, data_wait_fraction=data_wait/max(data_wait+batch_work, 1e-12),
+                           **probe)
                 row.update({'mean_'+key: value/examples for key, value in sums.items()
                             if key in ('positive_fraction', 'raw_min', 'raw_max', 'gradient_norm',
                                        'parameter_step_max', 'chamfer_loss', 'img_loss')})
+                # Old epochs retain their values; newly introduced timing fields are blank.
+                for previous in history:
+                    for key in row:
+                        previous.setdefault(key, None)
                 history.append(row)
                 write_csv(destination/'epochs.csv', history)
                 save_torch(last_file, dict(model=adapter.net.state_dict(), optimizer=adapter.optimizer.state_dict(),

@@ -8,6 +8,7 @@ import torch
 
 from retrain_adapters import NativeAdapter
 from retrain_common import ROOT, stable_seed
+from native_io_cache import PublisherReader
 
 
 class PublisherAdapter(NativeAdapter):
@@ -75,38 +76,38 @@ class PublisherDataset(torch.utils.data.Dataset):
     Normalization is performed per patch with the same input centroid/radius as
     the original batch normalization in load_h5_data. No point reorder or new FPS.
     """
-    def __init__(self, path, adapter, seed, limit=None):
+    def __init__(self, path, adapter, seed, limit=None, *, cache_root=None):
         self.path, self.adapter, self.seed = str(Path(path).resolve()), adapter, seed
-        self.file, self.epoch = None, 1
+        self.epoch = 1
         with h5py.File(self.path, 'r') as file:
             count = len(file['poisson_1024'])
         self.count = min(count, limit) if limit is not None else count
+        self.reader = PublisherReader(self.path, cache_root)
+        self.io_report = self.reader.report
 
     def __len__(self):
         return self.count
 
     def close(self):
-        if self.file is not None:
-            self.file.close()
-            self.file = None
+        self.reader.close()
 
     def __getitem__(self, index):
         if not 0 <= index < self.count:
             raise IndexError(index)
-        if self.file is None:
-            self.file = h5py.File(self.path, 'r', rdcc_nbytes=1024*1024)
         adapter = self.adapter
         backbone = adapter.kind in ('E0', 'E6')
         random_input = backbone or adapter.args.use_random_input
         key = 'poisson_1024' if random_input else 'poisson_256'
-        points = self.file[key][index:index+1]
+        raw_points = self.reader.read(key, index)
+        points = raw_points
         center = points.mean(axis=1, keepdims=True)
         points = points - center
         radius = np.sqrt((points**2).sum(axis=-1)).max(axis=1, keepdims=True)
         if not np.isfinite(radius).all() or np.any(radius <= 1e-12):
             raise ValueError(f'Degenerate input patch {index}: {self.path}')
         points = points / radius[..., None]
-        target = (self.file['poisson_1024'][index:index+1] - center) / radius[..., None]
+        raw_target = raw_points if key == 'poisson_1024' else self.reader.read('poisson_1024', index)
+        target = (raw_target - center) / radius[..., None]
         native = object.__new__(adapter.dataset_class)
         native.args = adapter.args
         if backbone:
@@ -122,9 +123,9 @@ class PublisherDataset(torch.utils.data.Dataset):
             native.augment = True  # Local Grad-PU validation extension; native train is True.
             if adapter.kind == 'PU-Gaussian':
                 native.compact = None
-                native.gt_data = (self.file['poisson_5120'][index:index+1]-center)/radius[..., None]
+                native.gt_data = (self.reader.read('poisson_5120', index)-center)/radius[..., None]
                 native.val = target
-                native.x6 = (self.file['poisson_1536'][index:index+1]-center)/radius[..., None]
+                native.x6 = (self.reader.read('poisson_1536', index)-center)/radius[..., None]
         state = np.random.get_state()
         np.random.seed(stable_seed(self.seed, 'publisher-augmentation', self.epoch, index))
         try:

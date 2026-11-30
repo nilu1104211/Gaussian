@@ -69,8 +69,13 @@ def execute(args):
     sources = runtime_sources()
     if args.resume_run:
         manifest = read_json(run_dir/'run.json')
-        if manifest['sources'] != sources or manifest['options'] != options_dict(args):
+        if manifest['options'] != options_dict(args):
             raise ValueError('Native run code/options changed; use a new run directory')
+        if manifest['sources'] != sources:
+            if 'io_resume_sources' not in manifest:
+                raise ValueError('Native run code/options changed; use a new run directory')
+            from upgrade_native_io import verify_resume_sources
+            verify_resume_sources(manifest, sources)
     else:
         run_dir.mkdir(parents=True, exist_ok=False)
         manifest = dict(status='preparing', options=options_dict(args), sources=sources,

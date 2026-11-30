@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "purpose": "Pinned publisher storage-only optimization and input-wait timing; all other sources/config/data must match",
+  "files": {
+    "compare/native_training_adapter.py": {
+      "before": [
+        "2b517c68d107f641ffcb17c644e68d3910bcbcba1a0a225dc2f80961eed1b692",
+        "af607459a82b7d1848ca075db24b39c7d1501a4aaf6c92d13054b0554bcbd08c"
+      ],
+      "after": [
+        "46eac3bac79b67fdd308574f5f1cb9f381f44debdbf96f6f9dbbd9558d55bb1c",
+        "742ea68be27257a3e084c5382a794bd8716ef44682caf66fa55e60f0e0384550"
+      ]
+    },
+    "compare/native_training_worker.py": {
+      "before": [
+        "54268b06b6b0cea14ed3d459c279bca545be2685df2306c8a6ab3fbc3de308df",
+        "cafb46298faff6c00361f9913b2379dcc08d8d10f5cb2ce175596fc1037cebd7"
+      ],
+      "after": [
+        "5d6fdf9df6bb25c61d31a2c03693e34f9a38f65e2da38543220534846a523789",
+        "8eba7eda786bbea47a698931ce32691b1f27727632430fe3bf5784980c441817"
+      ]
+    },
+    "compare/run_native_training.py": {
+      "before": [
+        "52a6043acb87373fe7c37677b84ef155ef563f9e6968deb4fad66fcc9d7102d3",
+        "b01edfd760934f39376735903933abb582fe91a6052becdecaf13ea77de559d8"
+      ],
+      "after": [
+        "0e6799825cb376b6ca73afffded220acecb4639e25fbcc57e18b8ff35d6eadd5",
+        "a1fa0190fd60270a001a9cdb129fa2c9e1f0d8934187b37f1393b29c836f8891"
+      ]
+    },
+    "compare/native_io_cache.py": {
+      "before": [
+        null
+      ],
+      "after": [
+        "7ae6734611bd529ce8154e982f52a88c979d4159324c64e7594f5f6d40880151",
+        "b7a72ae4bc98ee0f3fa8c2f8fc2e78a3854b6908258a2ee7c202dbeb3bde851a"
+      ]
+    },
+    "compare/upgrade_native_io.py": {
+      "before": [
+        null
+      ],
+      "after": [
+        "4d72eb66f174b9974c840d0a78273f0e9106879f613cad6751d99cfc57b63661",
+        "a272182771e7e3d9b146e532e7c9a702d2fb74663ac2ed32eb3f5a70c5fb324f"
+      ]
+    },
+    "compare/tests/test_native_io.py": {
+      "before": [
+        null
+      ],
+      "after": [
+        "6f8f6ff8d77fd50e74500ca63aa36900205bb77abd8dd19cb395d07d24f9a625",
+        "ea8fb4e28ea4585c58e2bea2d927ddef211059f5ce752a10f19a08bc80e88086"
+      ]
+    }
+  }
+}

@@ -7,6 +7,8 @@
 - E0（PU-CRN基线）、E6、Grad-PU、RepKPU：直接读作者指定的发布H5，不再从mesh给它们重新生成统一训练patch。
 - 归一化后调用各方法自己的 Dataset.__getitem__，保留原生采样、点顺序、旋转、缩放/抖动、PU-CRN输入裁剪等行为。
 - H5逐patch读取，num_workers=0，避免把完整H5及多个worker副本加载到主机内存。
+- 2026-11-30起，多patch压缩块使用逐点值不变的连续只读映射缓存；PU-GAN缓存约351.6MiB磁盘。
+  现有native队列需按compare/NATIVE_IO_COMMANDS.txt先备份并记录固定版本的I/O兼容升级，再用原--resume-run续训；无需重训已完成epoch。
 - E0/E6共享原始H5、种子、batch、增强随机性和训练预算；模型自身损失不同。
 - PU-Gaussian按作者 generate_dataset.py 的几何操作额外准备6x/20x监督：40960点Poisson表面、整物体归一化、FPS中心、5120邻域，再分别FPS得到256/1024/1536。
   只生成Gaussian需要的H5，分批写入压缩H5，不保存整套中间40960点XYZ。PU-GAN每训练mesh200patch；PU1K ShapeNet每mesh50patch，再追加PU-GAN训练patch。

@@ -1,0 +1,73 @@
+原生训练H5读取优化及现有队列续训（2026-11-30）
+
+当前任务：native-full-hdsum-20261127-121840 / pugan / E0，batch32。
+每轮750批，63—65轮约1522.5秒/轮，即25.4分钟，平均2.03秒/批。
+原始poisson_1024为gzip、chunks=(750,32,1)，逐patch随机访问会重复解压大块。
+另加载Git中修改前的PublisherDataset完整复核：E0读取+原生增强32patch约3.70秒，新方式约0.057秒，所有返回张量逐位相同。
+这是本地供数测试，不代表服务器整轮训练有同样的加速倍数。
+
+修复
+1. 压缩块跨多个patch时，顺序复制原始数组为连续.npy缓存，再用只读内存映射按需读取。
+2. 不重采样、不重排、不改变dtype。原始H5、增强、batch、模型、损失、调度、种子和HD相加口径保持原协议。
+3. E0/E6输入和GT共用poisson_1024时，只读一次原始patch。
+4. PU-GAN缓存约351.6MiB，默认位于data/native_io_cache/<原H5的SHA256>/，由各模型复用。
+5. 连续H5及每块一个patch的Gaussian H5不重复缓存。缓存损坏会报错。
+6. epochs.csv新增data_wait_seconds、train_batch_seconds、data_wait_fraction，旧轮次的新列留空。
+
+现有进度
+只允许native_io_upgrade_20261130.json固定的6个源码变更，其余源码和配置差异仍拒绝续训。
+升级不改原有sources、模型张量、optimizer、scheduler、RNG或config，只增加明确的兼容记录。
+每个受影响last.pth先备份到该模型目录的io_upgrade_20261130/last.before.pth，run.json和模型manifest也备份。
+停止时未完成epoch的部分更新未保存，需要重跑这一轮；此前完整epoch保留。
+已完成的模型和smoke会跳过，不会从头训练。
+
+一、本机上传（PowerShell）
+
+cd D:\dkwork\Gaussian
+git add -- compare/native_io_cache.py compare/upgrade_native_io.py compare/native_io_upgrade_20261130.json compare/native_training_adapter.py compare/native_training_worker.py compare/run_native_training.py compare/tests/test_native_io.py compare/NATIVE_IO_COMMANDS.txt compare/NATIVE_TRAINING_COMMANDS.txt
+git diff --cached --stat
+git commit -m "Cache publisher H5 reads and preserve training progress across IO upgrade"
+git push origin main
+
+二、服务器停止本队列的worker，再更新代码（Linux）
+
+cd ~/Gaussian
+conda activate scdata-v3
+PUGCS_RUN=compare/native-runs/native-full-hdsum-20261127-121840
+PUGCS_WORKER_PATTERN="^${CONDA_PREFIX}/bin/python -B -u ${PWD}/compare/native_training_worker[.]py --config ${PWD}/${PUGCS_RUN}/"
+pgrep -af "$PUGCS_WORKER_PATTERN"
+pkill -TERM -f "$PUGCS_WORKER_PATTERN"
+
+上面的匹配仅针对该run下的native worker。父队列会记录子进程退出错误并释放训练锁，这是切换的预期行为。
+若pgrep未显示该run的worker，不要扩大匹配条件去停止其他进程；升级工具还会检查训练锁和存活worker。
+
+git pull --ff-only
+
+三、先只检查，再备份并启用兼容记录
+
+PYTHONPATH="$PWD/compare/.pugaussian-runtime/python" PYTHONNOUSERSITE=1 python -u compare/upgrade_native_io.py --run-dir "$PUGCS_RUN"
+PYTHONPATH="$PWD/compare/.pugaussian-runtime/python" PYTHONNOUSERSITE=1 python -u compare/upgrade_native_io.py --run-dir "$PUGCS_RUN" --apply
+
+若出现unapproved source version、unexpected source changes或still running，保留完整报错，不手改sources或配置，不继续启动。
+--apply会检查原始H5、准备缓存、备份旧文件、再写明确的兼容记录；不会删除已有模型或结果。
+
+四、恢复同一个队列
+
+nohup python -u compare/run_native_training.py --resume-run "$PUGCS_RUN" >> "${PUGCS_RUN}.launch.log" 2>&1 &
+echo "PID: $! RUN: $PUGCS_RUN"
+tail -n 80 -f "${PUGCS_RUN}.launch.log"
+
+不加--epochs、--batch-size或--models，不改旧配置。
+如果last.pth为65轮，就从66轮继续；如果已经保存66轮，就从67轮继续。
+日志的Skipping completed表示跳过已完成的PU1K模型及smoke，然后继续未完成的PU-GAN任务。
+
+五、核对提速
+
+tail -n 5 "$PUGCS_RUN/pugan/E0/epochs.csv"
+nvidia-smi -l 1
+
+先比较同一模型每轮seconds是否低于原来的约1522.5秒，再看data_wait_fraction。
+train_batch_seconds是步骤的墙钟耗时，含传输、GPU计算及健康检查，不是独立的GPU kernel计时。
+若供数等待已低而整体仍慢，再分析算子及同步开销。
+
+后续新run仍使用原启动命令，无需升级工具。缓存和备份不上传Git；原始H5仍是数据来源和哈希核对依据。
