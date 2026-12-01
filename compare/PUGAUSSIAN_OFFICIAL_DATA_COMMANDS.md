@@ -2,7 +2,7 @@
 
 日期：2026-12-01。
 
-数据生成后直接使用官方顶层训练循环重跑两套数据集，参见 [完整重跑命令](D:/dkwork/Gaussian/compare/PUGAUSSIAN_OFFICIAL_RERUN_COMMANDS.md)。该完整入口包含按作者说明补齐的阶段采样 20→6，以及固定最后一轮的统一测试。
+数据生成后直接使用官方顶层训练循环重跑两套数据集，参见 [完整重跑命令](D:/dkwork/Gaussian/compare/PUGAUSSIAN_OFFICIAL_RERUN_COMMANDS.md)。该完整入口包含按作者说明补齐的阶段采样 20→6，以及用户要求的验证 CD 最优 best / 最后一轮 final 分别保存和统一测试。
 
 这条入口用于替代此前自建的 Gaussian 数据生成实现。它在子进程中直接执行仓库内的三份官方脚本，不改写 Poisson、XYZ 精度、FPS、KNN、patch 数、点序或 H5 写法：
 

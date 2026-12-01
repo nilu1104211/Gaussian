@@ -19,6 +19,7 @@ from data import PUDataset
 from configs import args as confg
 from utils.mv_utils import PCViews
 from model.models import PU_Gaussian, Just_gaussian 
+from checkpoint_selection import ValidationCDCheckpoints
 # Initialize PC Views
 pc_views = PCViews()
 
@@ -293,7 +294,7 @@ def train():
     print(f"Training on {len(train_dataset)} samples, validating on {len(valid_dataset)} samples")
     if writer is not None:
         print(f"Logging to {log_dir}")
-    best_val_loss = float('inf')
+    checkpoint_selection = ValidationCDCheckpoints(config.model_dir, torch.save)
     # load checkpoint if provided
     # Training loop
     for epoch in range(config.max_epochs):
@@ -339,6 +340,7 @@ def train():
         # # Validation
         model.net.eval()
         val_losses = []
+        val_examples = 0
         
         with torch.no_grad():
             for data in valid_loader:
@@ -349,18 +351,18 @@ def train():
                     input_pc, _, radius, gt_pc, x6 = data
                     model.set_input(input_pc.to(config.device), 0, gt_pc, x6)
                 val_loss = model.validate()
-                val_losses.append(val_loss.item())
+                val_losses.append(val_loss.item() * len(input_pc))
+                val_examples += len(input_pc)
         
-        avg_val_loss = sum(val_losses) / len(val_losses)
+        avg_val_loss = sum(val_losses) / val_examples
         avg_train_loss = sum(train_losses) / len(train_losses)
         if not np.isfinite([avg_train_loss, avg_val_loss]).all():
             raise FloatingPointError(f'Nonfinite loss at epoch {epoch + 1}')
-        if (config.val_h5_path or config.best_only) and model.training_stage == 2 and avg_val_loss < best_val_loss:
-            best_val_loss = avg_val_loss
-            best_path = os.path.join(config.model_dir, 'best.pth')
-            torch.save(model.net.state_dict(), best_path + '.tmp')
-            os.replace(best_path + '.tmp', best_path)
-            print(f'Best checkpoint updated at epoch {epoch + 1}: {best_path}')
+        if checkpoint_selection.observe(model.net.state_dict(), epoch=epoch + 1,
+                stage=model.training_stage, validation_cd=avg_val_loss,
+                final_epoch=epoch == config.max_epochs - 1):
+            print(f'Best validation CD checkpoint updated at epoch {epoch + 1}: '
+                  f'{config.model_dir}/best.pth; CD x1000={avg_val_loss:.8f}')
         
         # Log epoch metrics
         if writer is not None:

@@ -12,13 +12,25 @@
 2. 直接运行三份官方数据生成脚本，保留中间 XYZ，再生成四密度 H5。
 3. 直接执行 `PU-Gaussian-main/train.py` 的顶层训练循环：保留官方 `train_test_split(test_size=0.1)` 和每轮验证，不使用旧 native worker。
 4. 每个数据集从头训练 200 轮，100 轮 Gaussian + 100 轮联合训练，batch=32、初始 lr=0.001、每 50000 step 乘 0.7。
-5. 固定使用第 200 轮权重。作者文件名按 0 起算，因此选择 `epoch_199`，不按测试指标挑 best。
-6. 直接调用官方 `test.py`，6× 采样、两次 refinement、最终输出 4×。
-7. 统一评价 CD、HD 相加、P2F，生成该新实验的 `summary.csv`。
+5. 按用户要求，用第二阶段验证集 CD 最小值选择 `best.pth`，同时保存第 200 轮的 `final.pth`。
+6. 对 best、final 分别调用官方 `test.py`，6× 采样、两次 refinement、最终输出 4×。
+7. 两套权重分别统一评价 CD、HD 相加、P2F，生成该新实验的 `summary.csv`：两个数据集共四行结果。
 
-对本地 `train.py` 的新增修改仅在顶层 epoch 循环中，根据作者补充说明将 Gaussian 采样数设为第一阶段 20、第二阶段 6。模型、损失和 Adam 实现未改。命令显式设置阶段长度为 100+100，避免公开默认参数中的 1+199 / 固定采样数遗漏。
+本地 `train.py` 根据作者补充说明将 Gaussian 采样数设为第一阶段 20、第二阶段 6；按本次用户要求增加验证 CD 选 best 和独立 final 保存。模型、训练损失和 Adam 实现未改。命令显式设置阶段长度为 100+100，避免公开默认参数中的 1+199 / 固定采样数遗漏。
 
-沿用现有服务器运行环境，不能称为连作者当时环境与未披露权重选择过程都完全相同。测试调用官方脚本自身随机流程，没有注入旧 worker 的逐物体 seed；主指标公式及测试文件保持一致。本轮质量是否恢复，仍须根据训练后的结果判断。
+沿用现有服务器运行环境，不能称为连作者当时环境与未披露权重选择过程都完全相同。best 和 final 的测试进程均先初始化 seed=42，再执行原有官方 `test.py`，没有逐物体重新设 seed；使两套权重使用相同的起始随机条件。主指标公式及测试文件保持一致。本轮质量是否恢复，仍须根据训练后的结果判断。
+
+## best / final 的具体规则
+
+- 保留官方 90% 训练、10% 验证划分。
+- 选模指标是 `PointCloudModel.validate()` 返回的验证 patch 双向平方 CD ×1000，不是训练 total loss，也不是测试集 CD。
+- 每个 batch 的验证 CD 按实际样本数加权，避免最后不足一批的样本被过度加权。
+- 只在第二阶段（第 101～200 轮）选 best，避免第一阶段尚未训练 refinement 的权重进入最终候选。
+- CD 严格下降才更新 best；相同值保留较早轮次。
+- `best.pth`、`final.pth` 都是可直接加载的纯网络 `state_dict`。periodic checkpoint 也仍保留。
+- `checkpoint_selection.json` 保存验证 CD 历史、best / final 的 1-based 轮次、验证 CD、文件名和 SHA256；明确记录测试集未参与选模。
+- 这里沿用官方验证路径：一次 refinement 后在 eval 模式 FPS 到 4×；整物体测试仍沿用 `forward_test()` 的两次 refinement。这两个路径的区别不因新增选模而改变。
+- 本次新增的 best 规则属于用户指定的复现协议，不能写成作者公开 `Best.pth` 已证实使用的选择规则。
 
 ## 1. 本机上传 Git（PowerShell）
 
@@ -26,13 +38,13 @@
 
 ```powershell
 cd D:\dkwork\Gaussian
-git add -- compare/prepare_pugaussian_official_data.py compare/tests/test_pugaussian_official_data.py compare/PUGAUSSIAN_OFFICIAL_DATA_COMMANDS.md compare/run_pugaussian_official_training.sh compare/PU-Gaussian-main/train.py compare/tests/test_pugaussian_official_training.py compare/PUGAUSSIAN_OFFICIAL_RERUN_COMMANDS.md
+git add -- compare/prepare_pugaussian_official_data.py compare/tests/test_pugaussian_official_data.py compare/PUGAUSSIAN_OFFICIAL_DATA_COMMANDS.md compare/run_pugaussian_official_training.sh compare/PU-Gaussian-main/train.py compare/PU-Gaussian-main/configs.py compare/PU-Gaussian-main/checkpoint_selection.py compare/tests/test_pugaussian_official_training.py compare/PUGAUSSIAN_OFFICIAL_RERUN_COMMANDS.md
 git diff --cached --stat
-git commit -m "Run PU-Gaussian with official data generation and training loop"
+git commit -m "Select PU-Gaussian best by validation CD and retain final weights"
 git push origin main
 ```
 
-只上传本次七个文件，不使用 `git add .`。`compare/pucrn_pretrained_provenance.json` 和其他历史文档、未跟踪文件不属于本次改动。
+本条命令显式列出本轮所需的九个文件；已上传且未变化的文件不会重复进入提交。不使用 `git add .`。`compare/pucrn_pretrained_provenance.json` 和其他历史文档、未跟踪文件不属于本次改动。
 
 ## 2. 服务器拉取与只读检查（Bash）
 
@@ -141,9 +153,15 @@ cat "$PUGAUS_RUN/summary.csv"
 <PUGAUS_RUN>/protocol.json
 <PUGAUS_RUN>/pugan/checkpoints/
 <PUGAUS_RUN>/pu1k/checkpoints/
+<PUGAUS_RUN>/<dataset>/checkpoints/best.pth
+<PUGAUS_RUN>/<dataset>/checkpoints/final.pth
+<PUGAUS_RUN>/<dataset>/checkpoints/checkpoint_selection.json
+<PUGAUS_RUN>/<dataset>/best_checkpoint.txt
 <PUGAUS_RUN>/<dataset>/final_checkpoint.txt
-<PUGAUS_RUN>/<dataset>/test/xyz/
-<PUGAUS_RUN>/<dataset>/test/metrics/
+<PUGAUS_RUN>/<dataset>/test/best/xyz/
+<PUGAUS_RUN>/<dataset>/test/best/metrics/
+<PUGAUS_RUN>/<dataset>/test/final/xyz/
+<PUGAUS_RUN>/<dataset>/test/final/metrics/
 <PUGAUS_RUN>/summary.csv
 <PUGAUS_RUN>/completed.json
 ```
@@ -159,3 +177,5 @@ python -u compare/prepare_pugaussian_official_data.py --output-root data/pugauss
 官方顶层训练脚本保存的 checkpoint 是网络参数，不包含完整 Adam / scheduler / RNG 状态；本轮没有把它改造成旧 native worker 的完整续训机制。因此不能把旧的 `--resume-run` 用在本轮官方训练上，也不承诺训练中途可以无损恢复。训练中断时保留新 run 目录、`status.txt` 和对应 `train.log`，据实际阶段处理。
 
 新加源码文件及阶段采样修正会改变源码指纹；不要把它们套用为旧 native 运行的 IO-only 兼容升级。
+
+如果已上传先前的“只测 final”版本，需要重新提交和拉取本次更新，在新的 run 目录启动。运行中的旧进程不会自动获得已过去轮次的 best 权重，不在其运行中改源码。
