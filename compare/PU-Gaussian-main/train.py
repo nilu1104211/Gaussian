@@ -308,6 +308,10 @@ def train():
             config.training_stage = 2
             print("Switching to training stage 2")
 
+        # Author clarification: train Gaussian at 20x, then jointly train at 6x.
+        config.num_samples = 20 if model.training_stage == 1 else 6
+        model.net.Gaussian.num_samples = config.num_samples
+
         batches = tqdm(train_loader, desc=f"Epoch {epoch+1}/{config.max_epochs}", disable=config.best_only)
         for i, data in enumerate(batches, start=1):
             input_pc, x20, radius, val, x6 = data
