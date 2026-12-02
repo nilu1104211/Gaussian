@@ -9,7 +9,6 @@ import copy
 import random
 
 from utils import pc_utils
-from network.operations import group_knn
 
 class H5Dataset(data.Dataset):
     """
