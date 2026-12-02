@@ -18,6 +18,7 @@ sys.path[:0] = [str(HERE), str(ROOT / "compare")]
 from retrain_common import read_json, sha256, stable_seed, write_json
 from sample_train_val import output_lock, require, write_csv
 from training_data import FluidDataset, aggregate_validation, frame_rows, prepare
+from native_training_protocol import make_config, native_defaults
 
 MODELS = ("RepKPU", "PU-CRN", "Grad-PU")
 
@@ -28,23 +29,30 @@ def sources():
               ("retrain_adapters.py", "retrain_common.py", "retrain_worker.py",
                "native_training_adapter.py", "native_training_worker.py", "native_io_cache.py")]
     for folder in (ROOT / "compare/RepKPU-main", ROOT / "compare/Grad-PU-main",
-                   ROOT / "baseline/3DVision-main/PointUpsampling/PUCRN"):
+                   ROOT / "baseline/3DVision-main/PointUpsampling/PUCRN",
+                   ROOT / "our/PU-GCSNet/network", ROOT / "our/PU-GCSNet/utils"):
         files += [path for path in folder.rglob("*.py") if "__pycache__" not in path.parts]
+    files += [ROOT / "our/PU-GCSNet" / name for name in ("main.py", "model.py", "data.py")]
+    files.append(ROOT / "compare/native_training_protocol.py")
     return {path.relative_to(ROOT).as_posix(): sha256(path) for path in sorted(set(files))}
 
 
 def model_config(model, args, output, cache, manifest, smoke):
-    return dict(protocol="phys_liquid_native_patch_training_v1", model=model, dataset="phys_liquid",
-                native_argument_profile="pu1k", output=str(output), patch_root=str(cache),
+    reference_model = "E0" if model == "PU-CRN" else model
+    config = make_config(reference_model, args.native_profile, output,
+                         dict(training_h5=str(cache / "train.h5")), seed=42,
+                         epochs=args.epochs, batch_size=args.batch_size, evaluate_test=False)
+    config.update(protocol="phys_liquid_historical_native_training_v2", model=model, dataset="phys_liquid",
+                native_model=reference_model, native_argument_profile=args.native_profile,
+                output=str(output), patch_root=str(cache), data_seed=args.seed,
                 patch_manifest_sha256=sha256(cache / "manifest.json"),
                 train_h5_sha256=manifest["train"]["sha256"], val_h5_sha256=manifest["val"]["sha256"],
-                epochs=1 if smoke else args.epochs or (60 if model == "Grad-PU" else 100),
-                batch_size=args.batch_size, model_seed=42 if model == "PU-CRN" else 21,
-                seed=args.seed, grad_lr=.001, grad_head_bias=None,
-                decay_iter=max(1, round(50000 * 64 / args.batch_size)),
-                input_policy="native", smoke=smoke, smoke_batches=2,
+                smoke=smoke, smoke_batches=2,
                 selection="fixed_final_epoch; best validation patch CD retained as diagnostic",
                 diagnostic=args.diagnostic, log_every=args.log_every, val_every=args.val_every)
+    if smoke:
+        config["epochs"] = 1
+    return config
 
 
 def validate(adapter, dataset, loader, seed):
@@ -56,7 +64,7 @@ def validate(adapter, dataset, loader, seed):
         for batch in loader:
             prediction = adapter.predict_patch(batch["input"])
             with torch.no_grad():
-                forward, backward, _, _ = adapter.utils.chamfer_dist(
+                forward, backward, _, _ = adapter.distances(
                     prediction, batch["gt"].cuda().contiguous())
                 values = (forward.mean(1) + backward.mean(1)).cpu().tolist()
             for frame, value in zip(batch["frame_index"].tolist(), values):
@@ -88,9 +96,11 @@ def run_worker(config, resume):
         seed_all(config["model_seed"])
         adapter = FluidAdapter(config)
         operator_checks = cuda_operator_probe(adapter)
-        binaries = ["pointops_cuda", "chamfer_3D"]
-        if config["model"] == "PU-CRN" and adapter.backend == "pointnet2_ops":
+        binaries = [] if config["model"] == "PU-CRN" else ["pointops_cuda", "chamfer_3D"]
+        if adapter.backend == "historical_pointnet2":
             binaries.append("pointnet2_ops._ext")
+        if adapter.kind == "E0" and getattr(adapter.loss_module.losses, "nmdistance_forward", None):
+            binaries.append("losses")
         environment["operators"] = {name: sha256(importlib.import_module(name).__file__) for name in binaries}
         environment["pointnet_backend"] = adapter.backend
         limit = config["batch_size"] * config["smoke_batches"] if config["smoke"] else None
@@ -126,12 +136,12 @@ def run_worker(config, resume):
         with (out / "training.jsonl").open("a", encoding="utf-8") as log:
             for epoch in range(start, config["epochs"] + 1):
                 train.epoch = epoch
-                generator.manual_seed(stable_seed(config["model_seed"], "fluid-shuffle", epoch))
+                generator.manual_seed(stable_seed(config["model_seed"], "native-shuffle", epoch))
                 started, total, amount, gradient_max = time.monotonic(), 0.0, 0, 0.0
                 for index, batch in enumerate(loader, 1):
                     metrics = adapter.train_batch(batch, step, epoch)
                     require(all(math.isfinite(float(value)) for value in metrics.values()), "Nonfinite training metric")
-                    total += metrics["total_loss"] * len(batch["input"])
+                    total += metrics.get("total_loss", metrics.get("total")) * len(batch["input"])
                     gradient_max = max(gradient_max, metrics["gradient_norm"])
                     amount += len(batch["input"])
                     step += 1
@@ -196,7 +206,8 @@ def main():
     parser.add_argument("--patch-root", type=Path)
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, help="Override the historical method-specific batch sizes")
+    parser.add_argument("--native-profile", choices=("pu1k", "pugan"), default="pu1k")
     parser.add_argument("--epochs", type=int, help="Explicit budget override for each selected model")
     parser.add_argument("--patches-per-frame", type=int, default=12)
     parser.add_argument("--val-patches-per-frame", type=int, default=4)
@@ -213,7 +224,8 @@ def main():
     if args.worker:
         run_worker(read_json(args.worker), args.resume)
         return
-    require(args.batch_size >= 2 and args.patches_per_frame > 0 and args.val_patches_per_frame > 0
+    require((args.batch_size is None or args.batch_size >= 2)
+            and args.patches_per_frame > 0 and args.val_patches_per_frame > 0
             and args.log_every > 0 and args.val_every > 0
             and (args.epochs is None or args.epochs > 0), "Invalid positive training option")
     require(len(args.models) == len(set(args.models)), "Duplicate model")
@@ -224,8 +236,12 @@ def main():
         print(json.dumps(dict(data_root=str(base), patch_root=str(cache), frames=frames,
                     train_patches=frames["train"] * args.patches_per_frame,
                     validation_patches=frames["val"] * args.val_patches_per_frame,
-                    jobs=[dict(model=model, epochs=args.epochs or (60 if model == "Grad-PU" else 100),
-                               batch_size=args.batch_size, training="256 -> 1024", validation="fixed patches")
+                    native_profile=args.native_profile,
+                    jobs=[dict(model=model, epochs=args.epochs or native_defaults(
+                                   "E0" if model == "PU-CRN" else model, args.native_profile)["epochs"],
+                               batch_size=args.batch_size or native_defaults(
+                                   "E0" if model == "PU-CRN" else model, args.native_profile)["batch_size"],
+                               training="256 -> 1024", validation="fixed patches")
                           for model in args.models]), indent=2), flush=True)
         return
     manifest = prepare(base, cache, args.patches_per_frame, args.val_patches_per_frame,
@@ -238,7 +254,7 @@ def main():
     require(not args.resume or args.run_dir is not None, "Resume requires the original --run-dir")
     options = dict(data_root=str(base), patch_root=str(cache), models=args.models, batch_size=args.batch_size,
                    epochs=args.epochs, seed=args.seed, diagnostic=args.diagnostic, smoke_only=args.smoke_only,
-                   val_every=args.val_every,
+                   val_every=args.val_every, native_profile=args.native_profile,
                    patch_manifest_sha256=sha256(cache / "manifest.json"), sources=sources())
     env = worker_environment()
     lock = ROOT / "compare/.pugaussian-runtime/training.lock"
@@ -266,7 +282,8 @@ def main():
                 command = [sys.executable, "-B", "-u", str(Path(__file__).resolve()), "--worker", str(config_file)]
                 if args.resume:
                     command.append("--resume")
-                print(f"{'Smoke' if smoke else 'Training'} {model}, epochs={config['epochs']}, output={destination}", flush=True)
+                print(f"{'Smoke' if smoke else 'Training'} {model}, epochs={config['epochs']}, "
+                      f"batch={config['batch_size']}, profile={args.native_profile}, output={destination}", flush=True)
                 invoke(command, env, destination / "train.log")
         statuses = {model: read_json((out / "smoke" / model if args.smoke_only else out / model) / "status.json")
                     for model in args.models}

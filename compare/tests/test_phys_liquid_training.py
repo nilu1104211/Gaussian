@@ -109,20 +109,35 @@ class FluidTrainingTests(unittest.TestCase):
         info = dict(frames=[dict(sequence_id="A"), dict(sequence_id="A"), dict(sequence_id="B")])
         assert aggregate_validation({0: [1, 1], 1: [3, 3], 2: [9, 9]}, info) == 5.5
 
+    def test_training_step_and_scheduler_use_the_historical_adapter(self):
+        from native_training_adapter import PublisherAdapter
+        from training_model import FluidAdapter
+        assert FluidAdapter.train_batch is PublisherAdapter.train_batch
+        assert FluidAdapter.epoch_end is PublisherAdapter.epoch_end
+
 
     def test_three_native_training_budgets_and_final_selection(self):
+        from native_training_protocol import make_config
         tmp_path = self.folder
         (tmp_path / "manifest.json").write_text("{}")
-        args = SimpleNamespace(batch_size=32, seed=20261130, epochs=None, diagnostic=False, log_every=100, val_every=5)
+        args = SimpleNamespace(batch_size=None, seed=20261130, epochs=None, diagnostic=False,
+                               log_every=100, val_every=5, native_profile="pu1k")
         manifest = dict(train=dict(sha256="train"), val=dict(sha256="val"))
-        for model in MODELS:
-            config = model_config(model, args, tmp_path, tmp_path, manifest, False)
-            assert config["dataset"] == "phys_liquid" and config["native_argument_profile"] == "pu1k"
-            assert config["epochs"] == (60 if model == "Grad-PU" else 100)
-            assert config["model_seed"] == (42 if model == "PU-CRN" else 21)
-            assert config["grad_head_bias"] is None
-            assert config["selection"].startswith("fixed_final_epoch")
-            assert model_config(model, args, tmp_path, tmp_path, manifest, True)["epochs"] == 1
+        for profile in ("pu1k", "pugan"):
+            args.native_profile = profile
+            for model in MODELS:
+                config = model_config(model, args, tmp_path, tmp_path, manifest, False)
+                reference_model = "E0" if model == "PU-CRN" else model
+                reference = make_config(reference_model, profile, tmp_path, {}, seed=42)
+                for key in ("epochs", "batch_size", "model_seed", "decay_iter", "grad_lr",
+                            "grad_head_bias", "input_policy", "seed"):
+                    assert config[key] == reference[key], (model, profile, key)
+                assert config["native_model"] == reference_model
+                assert config["dataset"] == "phys_liquid" and config["native_argument_profile"] == profile
+                assert config["selection"].startswith("fixed_final_epoch")
+                assert model_config(model, args, tmp_path, tmp_path, manifest, True)["epochs"] == 1
+        args.native_profile, args.batch_size = "pu1k", 32
+        assert model_config("PU-CRN", args, tmp_path, tmp_path, manifest, False)["decay_iter"] == 100000
 
 
 if __name__ == "__main__":

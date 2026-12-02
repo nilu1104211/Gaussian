@@ -10,19 +10,21 @@
 
 patch 中心由整帧 8192 点 GT 上的最远点采样选择，每个中心通过欧氏 KNN 取 1024 点作为监督。新 patch 的 GT 点序固定随机打乱，避免 PU-CRN 的原生非均匀索引抽样意外选择一个距离带。从该 patch 的 GT 中均匀无放回抽取 256 点作为基础 Input。各随机流由集合、序列、帧号和种子确定。三网络使用同一份基础 patch 池。
 
-训练数据读取继续调用各方法的原生增强和采样逻辑，使用此前 PU1K 参数配置。RepKPU、Grad-PU 默认使用固定基础 Input，再按原生方法旋转和缩放。PU-CRN 沿用从 1024 点中动态非均匀抽取 256 点及原生旋转增强的行为。各局部 Input 和 GT 共用相应数据读取器的归一化变换。
+训练核心直接复用上次 native-full-hdsum-20261127-121840 使用的 PublisherAdapter、PublisherDataset 和 make_config。默认 --native-profile pu1k 对齐此前 PU1K 配置；--native-profile pugan 对齐此前 PU-GAN 配置。默认 PU1K 配置下，RepKPU、Grad-PU 使用固定基础 Input，再按原生方法旋转和缩放。PU-GAN 配置沿用其原生输入采样和抖动设置。PU-CRN 沿用从 1024 点中动态非均匀抽取 256 点及原生旋转增强的行为。各局部 Input 和 GT 共用相应数据读取器的归一化变换。
 
 训练和验证 patch 放在 `/home/zk/fluid_resampling/processed/training_patches_256_1024_v1`，两个 H5 的字段为 `poisson_256`、`poisson_1024` 和 `center_index`，另存 `manifest.json` 记录来源、划分及指纹。每个 patch 独立压缩，读取器逐 patch 读取。这两套点坐标未压缩体积合计约 1.12 GiB，实际大小取决于压缩效果。制备中断后可重复同一入口重建未完成的 patch 缓存，已经完成并通过哈希核验的缓存会复用。
 
-| 方法 | 默认 epoch | 默认 batch | 模型 seed | 损失与优化 |
-|---|---:|---:|---:|---|
-| RepKPU | 100 | 32 | 21 | 原生 CD、核点正则、Adam 参数分组及逐轮调度 |
-| PU-CRN | 100 | 32 | 42 | 原始 CRNet、三阶段 CD 之和、Adam 及步数衰减 |
-| Grad-PU | 60 | 32 | 21 | 原生距离回归、Adam 和每 20 轮乘 0.5 的调度 |
+| 方法 | epoch | PU1K 配置 batch | PU-GAN 配置 batch | 模型 seed |
+|---|---:|---:|---:|---:|
+| RepKPU | 100 | 32 | 32 | 21 |
+| PU-CRN | 100 | 64 | 32 | 42 |
+| Grad-PU | 60 | 32 | 32 | 21 |
 
-PU-CRN 的每阶段 CD 沿用原公式 `0.5 * mean(pred_to_gt) + 0.5 * mean(gt_to_pred)`。原始网络的 FPS、分组和距离运算复用已安装的 CUDA 扩展。若环境有 PointNet++ 扩展则直接使用，否则使用已有 pointops CUDA 的对应操作。每个 worker 运行距离值、梯度及 PU-CRN 分组/FPS 的参考核对。
+PU-CRN 复用历史实验中的 E0 基线，设置为 stage2=baseline，新增几何损失权重为 0。训练步、损失计算和优化器直接调用历史适配器。RepKPU 与 Grad-PU 也直接调用同一历史适配器的训练步和逐轮调度。Grad-PU 保留原始 ReLU、距离回归和查询点梯度检查。
 
-PU-CRN 的衰减间隔沿用原 PU1K 配置按 batch 换算，batch=32 时为 100000 次更新。正式日志记录每轮更新数和学习率。`--epochs` 与 `--batch-size` 可以显式覆盖预算，新的配置写入实验记录。
+初始学习率为 0.001。PU-CRN 默认每 50000 次更新乘 0.7，RepKPU 沿用逐轮的原生衰减，Grad-PU 每 20 轮乘 0.5。显式指定 --batch-size 时，PU-CRN 的步数衰减间隔按原训练入口的参考 batch 换算。模型初始化 seed 和训练随机配置沿用历史记录，流体 patch 制备 seed 单独记录为 20261130。
+
+流体数据采用本文件定义的新 patch 制备协议。每轮更新数由新 patch 数和各模型 batch 决定。该点连同新增验证诊断属于更换数据后的实验协议差异。
 
 ## 验证和权重
 
@@ -40,7 +42,7 @@ PU-CRN 的衰减间隔沿用原 PU1K 配置按 batch 换算，batch=32 时为 10
 cd D:\dkwork\Gaussian
 git add -- .gitignore baseline/3DVision-main/PointUpsampling/PUCRN/data.py compare/phys_liquid/training_data.py compare/phys_liquid/training_model.py compare/phys_liquid/train.py compare/phys_liquid/TRAINING.md compare/tests/test_phys_liquid_training.py
 git diff --cached --stat
-git commit -m "Add Phys-Liquid native training for three baselines"
+git commit -m "Align fluid baselines with historical native training"
 git push origin main
 ```
 
@@ -52,7 +54,7 @@ git push origin main
 cd /home/zk/Gaussian || exit 1
 git pull --ff-only origin main
 conda activate scdata-v3 || exit 1
-python -B compare/phys_liquid/train.py --data-root /home/zk/fluid_resampling --plan
+python -B compare/phys_liquid/train.py --data-root /home/zk/fluid_resampling --native-profile pu1k --plan
 df -h /home/zk/fluid_resampling /home/zk/Gaussian
 ```
 
@@ -66,15 +68,16 @@ conda activate scdata-v3 || exit 1
 mkdir -p /home/zk/Gaussian/compare/phys-liquid-training-runs
 nohup python -B -u compare/phys_liquid/train.py \
   --data-root /home/zk/fluid_resampling \
-  --run-dir /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v1 \
-  > /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v1.launch.log 2>&1 < /dev/null &
+  --native-profile pu1k \
+  --run-dir /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v2 \
+  > /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v2.launch.log 2>&1 < /dev/null &
 echo "PID=$!"
 ```
 
 查看进度。
 
 ```bash
-tail -n 40 -f /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v1.launch.log
+tail -n 40 -f /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v2.launch.log
 ```
 
 每个网络的日志、状态、权重和 `epochs.csv` 放在实验目录下的模型名子目录。顶层 `completed.json` 记录整组完成状态。短跑结果放在实验目录下的 `smoke` 子目录。
@@ -88,9 +91,10 @@ cd /home/zk/Gaussian || exit 1
 conda activate scdata-v3 || exit 1
 nohup python -B -u compare/phys_liquid/train.py \
   --data-root /home/zk/fluid_resampling \
-  --run-dir /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v1 \
+  --native-profile pu1k \
+  --run-dir /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v2 \
   --resume \
-  >> /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v1.launch.log 2>&1 < /dev/null &
+  >> /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-three-v2.launch.log 2>&1 < /dev/null &
 echo "PID=$!"
 ```
 
@@ -98,13 +102,12 @@ echo "PID=$!"
 
 权重文件的 `model` 字段是 PyTorch `state_dict`，`model_name` 和 `config` 标明方法及流体实验配置。加载训练结果时使用该字段，并实例化对应原始网络。
 
-## 本机核验记录
+## 与历史训练的核对记录
 
-2026-12-02 在本机完成以下核验。
+本轮核对了 native-full-hdsum-20261127-121840 保存的三网络 PU1K 和 PU-GAN 配置。epoch、batch、模型 seed、学习率、步数衰减配置和输入策略均按对应原记录生成。
 
-- 5 项回归测试通过，覆盖 Input 子集、确定性 patch、序列隔离、诊断样本限制、源数据变化检测、压缩缓存复用、验证序列等权和原生训练预算。
-- 用 4 个真实帧（训练 2 帧、验证 2 帧）构建诊断数据，覆盖 batch=32 的三个模型短跑和两轮训练。该测试将每训练帧 patch 数设为 32，以得到 64 个训练 patch。三个模型均完成反传、有效参数更新及验证，输出带有 `diagnostic=true` 标记。
-- 模拟 RepKPU 第 1 轮 checkpoint 提交后中断，再恢复完成第 2 轮，核对了优化器、调度器、随机状态和累计更新数。
-- 模拟缺少 PointNet++ 扩展的环境，PU-CRN 使用既有 pointops CUDA 完成前向、反传及验证，距离值、梯度、FPS、分组和分组梯度核对通过。
+PU-CRN 使用的 E0 网络源码和 Model 计算源码与历史 manifest 的 SHA256 对应，源码中的 Windows CRLF 换行先转换为 LF 后核对。训练代码中的 E0 指此前已运行的 PU-CRN 基线。
 
-服务器完整数据预算训练的收敛和最终性能，由正式运行结果评估。
+回归测试覆盖 patch 数据、划分隔离、缓存指纹、验证统计、两套原生配置，以及训练步和调度直接继承历史适配器。GPU 对照使用相同流体 patch、相同初始化和相同训练随机状态，比较历史适配器与流体入口的 Input/GT、初始权重和单次训练损失。服务器完整训练的收敛和最终性能由正式运行评估。
+
+本次对齐将训练协议版本更新为 v2，新增实验目录使用 fluid-three-v2。旧版入口产生的训练 checkpoint 继续对应旧版代码和配置。
