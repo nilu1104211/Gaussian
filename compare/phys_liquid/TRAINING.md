@@ -111,3 +111,58 @@ PU-CRN 使用的 E0 网络源码和 Model 计算源码与历史 manifest 的 SHA
 回归测试覆盖 patch 数据、划分隔离、缓存指纹、验证统计、两套原生配置，以及训练步和调度直接继承历史适配器。GPU 对照使用相同流体 patch、相同初始化和相同训练随机状态，比较历史适配器与流体入口的 Input/GT、初始权重和单次训练损失。服务器完整训练的收敛和最终性能由正式运行评估。
 
 本次对齐将训练协议版本更新为 v2，新增实验目录使用 fluid-three-v2。旧版入口产生的训练 checkpoint 继续对应旧版代码和配置。
+
+## 新增 ANCF-Net 与 PointPAD
+
+独立入口为 `compare/phys_liquid/train_extra.py`，适配器为 `extra_models.py`。现有三网络 v2 的 Python 源码和续训指纹范围保持原样，新入口使用同一个 GPU 训练锁。默认复用上述 74964 个训练 patch 和 3240 个固定验证 patch，不读取 PU1K/PU-GAN 的旧测试目录。
+
+| 方法 | epoch | batch | seed | 原生目标与调度 |
+|---|---:|---:|---:|---|
+| ANCF-Net | 100 | 32 | 21 | 距离回归；Adam；每 20 轮学习率乘 0.5 |
+| PointPAD | 100 | 32 | 21 | `10 * DCD + regularizer`；Adam 的 deform 参数组学习率为基础值的 0.1；逐轮乘 `0.05 ** (1 / 150)` |
+
+默认 PU1K 参数档位，初始学习率均为 0.001。网络和 Dataset.__getitem__ 直接使用 `n_compare` 中当前提供的源码，输入采样、归一化和增强沿用其原生方式。验证采用序列等权 patch CD，正式比较保存预定最后一轮 `final.pth`，同时保存诊断用 `best.pth` 及完整续训状态 `last.pth`。ANCF-Net 验证沿用原测试代码的 10 次查询点更新，检查有效距离场和查询点梯度。
+
+每个网络独立进程，先完成两者的短跑，再按 ANCF-Net → PointPAD 正式训练。`--wait-for-training` 会等待训练锁释放，期间不制备数据、不启动 GPU 计算；旧队列正常结束或退出释放锁后，新队列才开始。这个选项不修改训练参数，续训时可以继续使用。
+
+本机 PowerShell 上传（仅选择此次新增代码、说明和两个网络；不使用 `git add .`）：
+
+```powershell
+cd D:\dkwork\Gaussian
+git add -- n_compare compare/phys_liquid/train_extra.py compare/phys_liquid/extra_models.py compare/phys_liquid/TRAINING.md compare/tests/test_phys_liquid_extra_training.py
+git diff --cached --stat
+git commit -m "Add native fluid training for ANCF-Net and PointPAD"
+git push origin main
+```
+
+`n_compare/.gitignore` 排除自带的历史输出、权重、数据和编译二进制，保留模型 Python/CUDA 源码及小型 kernel dispositions PLY 文件。不要上传 Windows 编译扩展替代服务器已有算子。
+
+服务器首次启动：
+
+```bash
+cd /home/zk/Gaussian || exit 1
+conda activate scdata-v3 || exit 1
+git pull --ff-only origin main || exit 1
+
+python -B compare/phys_liquid/train_extra.py \
+  --data-root /home/zk/fluid_resampling --native-profile pu1k --plan || exit 1
+
+mkdir -p /home/zk/Gaussian/compare/phys-liquid-training-runs
+nohup python -B -u compare/phys_liquid/train_extra.py \
+  --data-root /home/zk/fluid_resampling \
+  --native-profile pu1k \
+  --run-dir /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-extra-v1 \
+  --wait-for-training \
+  > /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-extra-v1.launch.log 2>&1 < /dev/null &
+echo "PID=$!"
+```
+
+该首次启动命令只运行一次；已有任务中断且确认旧进程退出后，在相同命令中增加 `--resume` 并把日志重定向改为 `>>`。保留相同数据、缓存、代码和参数。实验目录中已有训练状态时不能重新无参数覆盖启动。
+
+查看进度：
+
+```bash
+tail -n 40 -f /home/zk/Gaussian/compare/phys-liquid-training-runs/fluid-extra-v1.launch.log
+```
+
+顶层 `completed.json` 是整组完成标志。`smoke` 子目录成功只表示短跑通过。每个模型正式结果位于 `fluid-extra-v1/ANCF-Net` 和 `fluid-extra-v1/PointPAD`。

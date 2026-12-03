@@ -1,0 +1,27 @@
+# Source only: datasets, checkpoints, experiment outputs and platform binaries stay local.
+data/
+output/
+pretrain/
+pretrained_model/
+result/
+results/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.hdf5
+*.so
+*.pyd
+*.o
+*.obj
+*.log
+*.xyz
+*.off
+*.npz
+*.npy
+events.out.tfevents.*
