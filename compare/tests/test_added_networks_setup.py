@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 FILE = Path(__file__).resolve().parents[1]/'phys_liquid/setup_added_networks.py'
 SPEC = importlib.util.spec_from_file_location('added_network_setup_under_test', FILE)
@@ -49,6 +50,26 @@ class SetupTests(unittest.TestCase):
         for name, expected in manifest['sha256'].items():
             content = (root/name).read_bytes().replace(b'\r\n', b'\n')
             self.assertEqual(hashlib.sha256(content).hexdigest(), expected, name)
+
+    def test_failed_extension_does_not_block_independent_models(self):
+        initial = dict(torch='unchanged',numpy='unchanged')
+        report = dict(initial=initial)
+        args = SimpleNamespace(create_toolchain=False,models=['PU-GAT','PSCU','PU-DT'],allow_partial=True)
+        names = set(name for values in MODULE.MODEL_EXTENSIONS.values() for name in values)
+        built = []
+        def build(spec,env):
+            built.append(spec['name'])
+            if spec['name']=='emd_cuda':raise RuntimeError('Expected compiler failure')
+            return dict(passed=True)
+        with patch.object(MODULE,'configure_toolchain',return_value=dict(includes=[])), \
+             patch.object(MODULE,'stage_sources',return_value={}), \
+             patch.object(MODULE,'extension_specs',return_value=[dict(name=n) for n in names]), \
+             patch.object(MODULE,'build_extension',side_effect=build),patch.object(MODULE,'run'), \
+             patch.object(MODULE.subprocess,'check_output',return_value=json.dumps(initial)):
+            MODULE.install_selected(args,{},None,report,lambda:None)
+        self.assertEqual(report['ready_models'],['PSCU','PU-DT'])
+        self.assertEqual(report['failed_models'],['PU-GAT'])
+        self.assertEqual(built.count('pointnet2_ops._ext'),1)
 
 if __name__ == '__main__':
     unittest.main()

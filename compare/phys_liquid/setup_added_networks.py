@@ -29,6 +29,9 @@ CUDA_PACKAGES = ['cuda-nvcc=12.1.105', 'cuda-cudart-dev=12.1.105',
                  'cuda-cccl=12.1.109', 'gxx_linux-64=11']
 CHANNELS = ['--override-channels', '--strict-channel-priority',
             '-c', 'nvidia/label/cuda-12.1.1', '-c', 'conda-forge']
+MODEL_EXTENSIONS = {'PSCU': ['pointnet2_ops._ext'],
+                    'PU-DT': ['pointnet2_ops._ext', 'emd', 'knn'],
+                    'PU-GAT': ['pointnet2._ext', 'emd_cuda', 'knn']}
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -110,8 +113,13 @@ def configure_toolchain(create, env, torch):
                 arch=env['TORCH_CUDA_ARCH_LIST'], includes=[str(path) for path in includes])
 
 def copy_package(source, destination):
+    def unchanged_copy(src, dst):
+        if not Path(dst).is_file() or Path(src).read_bytes() != Path(dst).read_bytes():
+            shutil.copy2(src, dst)
+        return dst
     shutil.copytree(source, destination, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns('__pycache__', 'build', 'dist', '_ext', '*.so', '*.pyd', '*.o'))
+                    ignore=shutil.ignore_patterns('__pycache__', 'build', 'dist', '_ext', '*.so', '*.pyd', '*.o'),
+                    copy_function=unchanged_copy)
     if not (destination/'__init__.py').exists():
         (destination/'__init__.py').write_text('', encoding='utf-8')
 
@@ -162,18 +170,39 @@ def render_setup(specs):
             ' ext_modules=[CUDAExtension(**spec, extra_compile_args={"cxx":["-O2"],"nvcc":["-O2"]}) for spec in specs],\n'
             ' cmdclass={"build_ext":BuildExtension.with_options(use_ninja=True)})\n')
 
+def build_extension(spec, env):
+    label = spec['name'].replace('.', '_')
+    setup = BUILD/f'setup-{label}.py'
+    setup.write_text(render_setup([spec]), encoding='utf-8')
+    log = BUILD/f'build-{label}.log'
+    command = [sys.executable, str(setup), 'build_ext', '--build-lib', str(TARGET),
+               '--build-temp', str(BUILD/'objects')]
+    print('+ '+shlex.join(command), flush=True)
+    with log.open('w', encoding='utf-8') as stream:
+        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, errors='replace', bufsize=1)
+        for line in process.stdout:
+            print(line, end='', flush=True)
+            stream.write(line)
+        code = process.wait()
+    if code:
+        raise RuntimeError(f"{spec['name']} build failed; first compiler errors are in {log}")
+    return dict(passed=True, log=str(log))
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--install', action='store_true')
     parser.add_argument('--create-toolchain', action='store_true')
     parser.add_argument('--plan', action='store_true')
+    parser.add_argument('--models', nargs='+', choices=list(MODEL_EXTENSIONS), default=list(MODEL_EXTENSIONS))
+    parser.add_argument('--allow-partial', action='store_true', help='Continue with models that pass when another model fails')
     args = parser.parse_args()
     if args.plan or not args.install:
         print(json.dumps(dict(action='plan_only', active_environment_modified=False,
             runtime=str(RUNTIME), python_target=str(TARGET), private_toolchain=str(TOOLCHAIN),
             cuda_packages=CUDA_PACKAGES, small_packages=SMALL_PACKAGES,
-            operators=['pointnet2_ops._ext', 'pointnet2._ext', 'emd', 'emd_cuda', 'knn'],
-            final_checks=['operators', 'PSCU', 'PU-DT', 'PU-GAT'], formal_training_started=False), indent=2))
+            models=args.models, operators=list(dict.fromkeys(name for model in args.models for name in MODEL_EXTENSIONS[model])),
+            final_checks=args.models, formal_training_started=False), indent=2))
         return
     if sys.platform != 'linux':
         raise RuntimeError('Run installation on the Linux server in scdata-v3. --plan works on other platforms.')
@@ -196,42 +225,66 @@ def main():
         (RUNTIME/'setup-report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     save()
     try:
+        from sample_train_val import output_lock
+        lock = ROOT/'compare/.pugaussian-runtime/training.lock'
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with output_lock(lock):
+            install_selected(args, env, torch, report, save)
+    except BaseException as exc:
+        report.update(state='failed', error=f'{type(exc).__name__}: {exc}')
+        save()
+        raise
+
+def install_selected(args, env, torch, report, save):
         report['toolchain'] = configure_toolchain(args.create_toolchain, env, torch)
         run([sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check', '--no-deps',
              '--only-binary=:all:', '--upgrade', '--target', str(TARGET), *SMALL_PACKAGES], env)
         run([sys.executable, '-c',
              'import cv2,easydict,transforms3d,tensorboardX,ninja,torchvision; print("SMALL_DEPENDENCY_IMPORTS_PASSED")'], env)
         report['knn_source'] = stage_sources()
-        specs = extension_specs(report['toolchain']['includes'])
-        setup = BUILD/'setup.py'
-        setup.write_text(render_setup(specs), encoding='utf-8')
-        run([sys.executable, str(setup), 'build_ext', '--build-lib', str(TARGET),
-             '--build-temp', str(BUILD/'objects')], env)
-        report['state'] = 'checking_native_ops_and_models'
-        save()
-        from sample_train_val import output_lock
-        lock = ROOT/'compare/.pugaussian-runtime/training.lock'
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        with output_lock(lock):
-            for model in ('operators', 'PSCU', 'PU-DT', 'PU-GAT'):
+        specs = {spec['name']:spec for spec in extension_specs(report['toolchain']['includes'])}
+        built, statuses = {}, {}
+        for model in args.models:
+            try:
+                for name in MODEL_EXTENSIONS[model]:
+                    if name not in built:
+                        try:
+                            built[name] = build_extension(specs[name], env)
+                        except Exception as exc:
+                            built[name] = dict(passed=False, error=str(exc))
+                    if not built[name]['passed']:
+                        raise RuntimeError(built[name]['error'])
+                run([sys.executable, '-B', '-u', str(HERE/'smoke_added_networks.py'),
+                     '--model', 'operators', '--for-model', model], env)
                 run([sys.executable, '-B', '-u', str(HERE/'smoke_added_networks.py'), '--model', model], env)
+                statuses[model] = dict(passed=True)
+                print(f'MODEL_ENVIRONMENT_PASSED {model}', flush=True)
+            except Exception as exc:
+                statuses[model] = dict(passed=False, error=f'{type(exc).__name__}: {exc}')
+                print(f'MODEL_ENVIRONMENT_FAILED {model}: {exc}', flush=True)
+            report.update(state='checking_models', operators=built, models=statuses)
+            save()
         run([sys.executable, '-B', str(HERE/'check_added_networks.py'),
              '--output', str(RUNTIME/'preflight-after-install.json')], env)
         verification = subprocess.check_output([sys.executable, '-c',
             'import json,torch,numpy;print(json.dumps(dict(torch=str(torch.__version__),torch_file=torch.__file__,numpy=numpy.__version__,numpy_file=numpy.__file__)))'],
             env=env, text=True)
         report['after'] = json.loads(verification)
-        if report['after'] != initial:
+        if report['after'] != report['initial']:
             raise RuntimeError('Active torch or NumPy installation changed')
-        report.update(state='completed', native_operator_and_model_smoke_passed=True,
-            active_torch_numpy_unchanged=True, fluid_training_entry_ready=False)
+        passed = [model for model,status in statuses.items() if status['passed']]
+        failed = [model for model,status in statuses.items() if not status['passed']]
+        report.update(state='completed' if not failed else 'partial', ready_models=passed, failed_models=failed,
+            native_operator_and_model_smoke_passed=not failed,
+            active_torch_numpy_unchanged=True,
+            fluid_training_entry_available=(HERE/'train_added.py').is_file(),
+            real_data_smoke_required_before_formal_training=True)
         save()
-        print('ADDED_NETWORK_ENVIRONMENT_CHECKS_PASSED', flush=True)
+        if not passed or (failed and not args.allow_partial):
+            raise RuntimeError(f'Model checks incomplete: ready={passed}, failed={failed}. Other model records have been retained.')
+        print('ADDED_NETWORK_ENVIRONMENT_CHECKS_PASSED' if not failed else
+              'ADDED_NETWORK_ENVIRONMENT_PARTIAL '+json.dumps(passed), flush=True)
         print('Environment and synthetic smoke only; formal fluid training has not started.', flush=True)
-    except BaseException as exc:
-        report.update(state='failed', error=f'{type(exc).__name__}: {exc}')
-        save()
-        raise
 
 if __name__ == '__main__':
     main()

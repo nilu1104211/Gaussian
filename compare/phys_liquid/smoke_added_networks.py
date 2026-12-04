@@ -11,18 +11,22 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RUNTIME = ROOT/'compare/.physliquid-runtime/added_networks'
 
-def operator_checks(torch):
-    from knn_cuda import KNN
+def operator_checks(torch, model=None):
     torch.manual_seed(123)
-    for dimension in (3, 16):
-        ref = torch.rand(2, 64, dimension, device='cuda', requires_grad=True)
-        query = torch.rand(2, 17, dimension, device='cuda', requires_grad=True)
-        actual, indices = KNN(k=4, transpose_mode=True)(ref, query)
-        expected, ids = torch.cdist(query, ref, compute_mode='donot_use_mm_for_euclid_dist').topk(4, largest=False)
-        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
-        torch.testing.assert_close(indices.long(), ids)
-        assert not actual.requires_grad, 'Native KNN distances must keep their original no_grad behavior'
-    for name in ('pointnet2_ops.pointnet2_utils', 'pointnet2.pointnet2_utils'):
+    if model != 'PSCU':
+        from knn_cuda import KNN
+        for dimension in (3, 16):
+            ref = torch.rand(2, 64, dimension, device='cuda', requires_grad=True)
+            query = torch.rand(2, 17, dimension, device='cuda', requires_grad=True)
+            actual, indices = KNN(k=4, transpose_mode=True)(ref, query)
+            expected, ids = torch.cdist(query, ref, compute_mode='donot_use_mm_for_euclid_dist').topk(4, largest=False)
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(indices.long(), ids)
+            assert not actual.requires_grad, 'Native KNN distances must keep their original no_grad behavior'
+    names = (['pointnet2_ops.pointnet2_utils'] if model in ('PSCU', 'PU-DT') else
+             ['pointnet2.pointnet2_utils'] if model == 'PU-GAT' else
+             ['pointnet2_ops.pointnet2_utils', 'pointnet2.pointnet2_utils'])
+    for name in names:
         ops = importlib.import_module(name)
         xyz = torch.rand(2, 64, 3, device='cuda').contiguous()
         features = torch.rand(2, 8, 64, device='cuda', requires_grad=True)
@@ -71,7 +75,7 @@ def operator_checks(torch):
         selected = torch.gather(xyz[:, None].expand(-1, 10, -1, -1), 2,
                                 ball.long()[..., None].expand(-1, -1, -1, 3))
         assert ((selected-centers[:, :, None]).square().sum(-1) <= .25+1e-6).all()
-    return dict(knn_distances_indices_and_no_grad=True,
+    return dict(knn_distances_indices_and_no_grad=model != 'PSCU',
         pointnet2_fps_gather_group_interpolate_ballquery_and_gradients=True)
 
 def model_smoke(torch, model):
@@ -150,6 +154,7 @@ def model_smoke(torch, model):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', choices=['operators', 'PSCU', 'PU-DT', 'PU-GAT'], required=True)
+    parser.add_argument('--for-model', choices=['PSCU', 'PU-DT', 'PU-GAT'])
     args = parser.parse_args()
     for path in reversed([RUNTIME/'python', ROOT/'compare/.pugaussian-runtime/python', ROOT/'compare/.physliquid-runtime/python']):
         if path.is_dir():
@@ -158,7 +163,7 @@ def main():
     torch.set_num_threads(2)
     if not torch.cuda.is_available():
         raise RuntimeError('CUDA unavailable')
-    result = operator_checks(torch) if args.model == 'operators' else model_smoke(torch, args.model)
+    result = operator_checks(torch, args.for_model) if args.model == 'operators' else model_smoke(torch, args.model)
     torch.cuda.synchronize()
     result.update(model=args.model, passed=True, torch=str(torch.__version__), cuda=torch.version.cuda)
     native = ['pointnet2_ops._ext', 'pointnet2._ext', 'knn', 'emd', 'emd_cuda', 'chamfer_3D']
@@ -170,12 +175,13 @@ def main():
         name = getattr(module, '__file__', None)
         if name:
             path = Path(name).resolve()
-            if project in path.parents and path.suffix == '.py':
+            if (project in path.parents or RUNTIME in path.parents) and path.suffix == '.py':
                 source_files.add(path)
     result['source_sha256'] = {path.relative_to(ROOT).as_posix():hashlib.sha256(path.read_bytes()).hexdigest()
                                for path in sorted(source_files)}
     RUNTIME.mkdir(parents=True, exist_ok=True)
-    (RUNTIME/f'smoke-{args.model}.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+    name = f'operators-{args.for_model}' if args.model == 'operators' and args.for_model else args.model
+    (RUNTIME/f'smoke-{name}.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(json.dumps(result), flush=True)
 
 if __name__ == '__main__':
