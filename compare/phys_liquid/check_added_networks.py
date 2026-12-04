@@ -1,0 +1,110 @@
+"""Read-only server preflight for PSCU, PU-DT and PU-GAT.
+
+Inspect native-module specs without executing package initializers: some of
+these packages start a CUDA compilation as a side effect of ordinary import.
+This does not install packages, compile operators, or launch a training job.
+"""
+import argparse
+import importlib.machinery
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNTIME = ROOT/'compare/.physliquid-runtime/added_networks'
+
+def find_without_import(name, search_path=None):
+    """Walk module search paths without importing parent packages."""
+    search = list(sys.path if search_path is None else search_path)
+    spec = None
+    parts = name.split('.')
+    for index, part in enumerate(parts):
+        spec = importlib.machinery.PathFinder.find_spec('.'.join(parts[:index+1]), search)
+        if spec is None:
+            return None
+        if index < len(parts)-1:
+            if spec.submodule_search_locations is None:
+                return None
+            search = list(spec.submodule_search_locations)
+    return spec
+
+def inspect_module(name):
+    spec = find_without_import(name)
+    if spec is None:
+        return dict(present=False)
+    origin = spec.origin
+    binary = isinstance(spec.loader, importlib.machinery.ExtensionFileLoader)
+    return dict(present=True, origin=origin, compiled_binary=binary)
+
+def command_version(executable):
+    if not executable:
+        return None
+    result = subprocess.run([executable, '--version'], capture_output=True, text=True,
+                            errors='replace', timeout=15)
+    return dict(returncode=result.returncode, output=(result.stdout+result.stderr).strip())
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    paths = [RUNTIME/'python', ROOT/'compare/.pugaussian-runtime/python',
+             ROOT/'compare/.physliquid-runtime/python']
+    sys.path[:0] = [str(path) for path in paths if path.is_dir()]
+    report = dict(read_only=True, packages_installed=False, cuda_compiled=False,
+        training_started=False, platform=platform.platform(), python=sys.version,
+        executable=sys.executable, runtime_search_paths=[str(path) for path in paths],
+        nvcc=shutil.which('nvcc'), cxx=shutil.which('c++') or shutil.which('g++') or shutil.which('cl'),
+        CUDA_HOME_environment=os.environ.get('CUDA_HOME'),
+        existing_training_lock=str(ROOT/'compare/.pugaussian-runtime/training.lock'))
+    try:
+        import torch
+        report['torch'] = dict(version=str(torch.__version__), cuda=torch.version.cuda,
+                              location=torch.__file__, cuda_available=torch.cuda.is_available())
+        if torch.cuda.is_available():
+            report['torch']['gpus'] = [dict(index=index, name=torch.cuda.get_device_name(index),
+                capability=list(torch.cuda.get_device_capability(index))) for index in range(torch.cuda.device_count())]
+        include = Path(torch.__file__).parent/'include'
+        report['torch_headers'] = {name:(include/name).is_file() for name in
+                                  ('THC/THC.h', 'c10/cuda/CUDAException.h')}
+    except Exception as exc:
+        report['torch'] = dict(error=f'{type(exc).__name__}: {exc}')
+    report['nvcc_version'] = command_version(report['nvcc'])
+    dependencies = ['numpy', 'scipy', 'h5py', 'open3d', 'einops', 'torchvision', 'cv2',
+                    'PIL', 'matplotlib', 'sklearn', 'tqdm', 'tensorboard', 'tensorboardX',
+                    'easydict', 'transforms3d', 'ninja', 'knn_cuda',
+                    'pointops_cuda', 'chamfer_3D', 'pointnet2_ops', 'pointnet2_ops._ext',
+                    'pointnet2', 'pointnet2._ext', 'emd', 'emd_cuda']
+    report['modules'] = {name:inspect_module(name) for name in dependencies}
+    report['distribution_versions'] = {}
+    for name in ('torch', 'numpy', 'open3d', 'torchvision', 'tensorboardX', 'easydict',
+                 'transforms3d', 'KNN-CUDA', 'pointnet2-ops'):
+        try:
+            report['distribution_versions'][name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    required = {
+        'PSCU': ['chamfer_3D', 'pointnet2_ops._ext', 'tensorboardX', 'easydict', 'transforms3d', 'cv2'],
+        'PU-DT': ['chamfer_3D', 'pointnet2_ops._ext', 'knn_cuda', 'emd'],
+        'PU-GAT': ['pointnet2._ext', 'knn_cuda', 'emd_cuda', 'torchvision']}
+    native_binaries = {'chamfer_3D', 'pointnet2_ops._ext', 'pointnet2._ext', 'emd', 'emd_cuda'}
+    report['models'] = {model:dict(missing=[name for name in names if not report['modules'][name]['present']
+        or (name in native_binaries and not report['modules'][name].get('compiled_binary'))],
+        import_and_cuda_execution_verified=False, fluid_training_entry_ready=False)
+        for model,names in required.items()}
+    report['notes'] = ['Module presence does not establish successful CUDA execution.',
+        'No knn_cuda/pointnet2 package initialization is executed by this preflight.',
+        'Keep the existing torch/numpy environment; install additions only after reviewing missing items.',
+        'The old KNN_CUDA 0.2 release URL returned HTTP404 during preparation; do not rely on it without a valid source.',
+        'The existing train_extra.py supports ANCF-Net and PointPAD; these three models are not integrated yet.']
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+
+if __name__ == '__main__':
+    main()

@@ -25,3 +25,15 @@ __pycache__/
 *.npz
 *.npy
 events.out.tfevents.*
+*.pth.tar
+out_path/
+outpath/
+checkpoints/
+log/
+logs/
+eval_logs/
+CMakeFiles/
+CMakeCache.txt
+**/evaluation_code/evaluation
+**/evaluate_code/evaluation
+**/tf_ops/grouping/selection_sort_cuda
