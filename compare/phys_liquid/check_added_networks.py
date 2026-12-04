@@ -5,6 +5,7 @@ these packages start a CUDA compilation as a side effect of ordinary import.
 This does not install packages, compile operators, or launch a training job.
 """
 import argparse
+import hashlib
 import importlib.machinery
 import importlib.metadata
 import json
@@ -48,6 +49,27 @@ def command_version(executable):
                             errors='replace', timeout=15)
     return dict(returncode=result.returncode, output=(result.stdout+result.stderr).strip())
 
+def smoke_record_valid(path, torch_version):
+    """A saved PASS applies only to the same native binaries and Python sources."""
+    try:
+        record = json.loads(Path(path).read_text(encoding='utf-8'))
+        if (not record.get('passed') or record.get('torch') != torch_version
+                or not record.get('native_binary_sha256') or not record.get('source_sha256')):
+            return False
+        for name, expected in record['native_binary_sha256'].items():
+            spec = find_without_import(name)
+            if spec is None or not isinstance(spec.loader, importlib.machinery.ExtensionFileLoader):
+                return False
+            if hashlib.sha256(Path(spec.origin).read_bytes()).hexdigest() != expected:
+                return False
+        for relative, expected in record['source_sha256'].items():
+            source = (ROOT/relative).resolve()
+            if ROOT not in source.parents or hashlib.sha256(source.read_bytes()).hexdigest() != expected:
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path)
@@ -74,6 +96,7 @@ def main():
     except Exception as exc:
         report['torch'] = dict(error=f'{type(exc).__name__}: {exc}')
     report['nvcc_version'] = command_version(report['nvcc'])
+    report['cxx_version'] = command_version(report['cxx'])
     dependencies = ['numpy', 'scipy', 'h5py', 'open3d', 'einops', 'torchvision', 'cv2',
                     'PIL', 'matplotlib', 'sklearn', 'tqdm', 'tensorboard', 'tensorboardX',
                     'easydict', 'transforms3d', 'ninja', 'knn_cuda',
@@ -92,14 +115,16 @@ def main():
         'PU-DT': ['chamfer_3D', 'pointnet2_ops._ext', 'knn_cuda', 'emd'],
         'PU-GAT': ['pointnet2._ext', 'knn_cuda', 'emd_cuda', 'torchvision']}
     native_binaries = {'chamfer_3D', 'pointnet2_ops._ext', 'pointnet2._ext', 'emd', 'emd_cuda'}
+    operator_pass = smoke_record_valid(RUNTIME/'smoke-operators.json', report['torch'].get('version'))
     report['models'] = {model:dict(missing=[name for name in names if not report['modules'][name]['present']
         or (name in native_binaries and not report['modules'][name].get('compiled_binary'))],
-        import_and_cuda_execution_verified=False, fluid_training_entry_ready=False)
+        import_and_cuda_execution_verified=operator_pass and smoke_record_valid(RUNTIME/f'smoke-{model}.json', report['torch'].get('version')),
+        fluid_training_entry_ready=False)
         for model,names in required.items()}
     report['notes'] = ['Module presence does not establish successful CUDA execution.',
         'No knn_cuda/pointnet2 package initialization is executed by this preflight.',
         'Keep the existing torch/numpy environment; install additions only after reviewing missing items.',
-        'The old KNN_CUDA 0.2 release URL returned HTTP404 during preparation; do not rely on it without a valid source.',
+        'The original KNN URL is unavailable; setup_added_networks.py uses the vendored pinned fork, with operator reference checks.',
         'The existing train_extra.py supports ANCF-Net and PointPAD; these three models are not integrated yet.']
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
