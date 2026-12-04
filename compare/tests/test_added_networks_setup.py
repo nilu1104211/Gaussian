@@ -1,11 +1,14 @@
 """Setup isolation, source pinning and generated compiler configuration."""
 import ast
+from contextlib import contextmanager
+import errno
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -16,6 +19,72 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 class SetupTests(unittest.TestCase):
+    def test_wait_retries_busy_training_lock_before_entering_body(self):
+        events = []
+        @contextmanager
+        def lock(path):
+            events.append('acquire')
+            if events == ['acquire']:
+                raise BlockingIOError(errno.EAGAIN,'busy')
+            try:
+                yield
+            finally:
+                events.append('release')
+        with tempfile.TemporaryDirectory() as folder,patch.object(MODULE,'ROOT',Path(folder)), \
+             patch.dict(sys.modules,{'sample_train_val':SimpleNamespace(output_lock=lock)}), \
+             patch.object(MODULE.time,'sleep') as sleep:
+            with MODULE.training_lock(wait=True):
+                events.append('install')
+        self.assertEqual(events,['acquire','acquire','install','release'])
+        sleep.assert_called_once_with(15)
+
+    def test_busy_lock_without_wait_fails_immediately(self):
+        @contextmanager
+        def lock(path):
+            raise BlockingIOError(errno.EAGAIN,'busy')
+            yield
+        with tempfile.TemporaryDirectory() as folder,patch.object(MODULE,'ROOT',Path(folder)), \
+             patch.dict(sys.modules,{'sample_train_val':SimpleNamespace(output_lock=lock)}), \
+             patch.object(MODULE.time,'sleep') as sleep:
+            with self.assertRaises(BlockingIOError):
+                with MODULE.training_lock(wait=False):
+                    self.fail('Must not install while busy')
+        sleep.assert_not_called()
+
+    def test_wait_does_not_retry_installation_errors(self):
+        events = []
+        @contextmanager
+        def lock(path):
+            events.append('acquire')
+            try:
+                yield
+            finally:
+                events.append('release')
+        with tempfile.TemporaryDirectory() as folder,patch.object(MODULE,'ROOT',Path(folder)), \
+             patch.dict(sys.modules,{'sample_train_val':SimpleNamespace(output_lock=lock)}), \
+             patch.object(MODULE.time,'sleep') as sleep:
+            with self.assertRaises(BlockingIOError):
+                with MODULE.training_lock(wait=True):
+                    raise BlockingIOError(errno.EAGAIN,'installation failure')
+        self.assertEqual(events,['acquire','release'])
+        sleep.assert_not_called()
+
+    def test_install_entrypoint_acquires_lock_before_initialization(self):
+        events = []
+        @contextmanager
+        def lock(wait):
+            self.assertTrue(wait)
+            events.append('lock')
+            try:
+                yield
+            finally:
+                events.append('release')
+        with patch.object(sys,'argv',['setup_added_networks.py','--install','--wait-for-training']), \
+             patch.object(sys,'platform','linux'),patch.object(MODULE,'training_lock',side_effect=lock), \
+             patch.object(MODULE,'install',side_effect=lambda args:events.append('install')):
+            MODULE.main()
+        self.assertEqual(events,['lock','install','release'])
+
     def test_same_stem_cpp_cuda_have_distinct_unix_object_files(self):
         # Exercise the same Unix object-name mapping used by setup.py, rather
         # than JIT's different .cuda.o mapping. No CUDA compiler is needed.

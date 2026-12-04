@@ -6,6 +6,8 @@ builds the supplied native operators, then runs operator/model smoke checks.
 This does not create a formal training run or modify model/loss definitions.
 """
 import argparse
+from contextlib import contextmanager, ExitStack
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +18,7 @@ import shutil
 import site
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -32,6 +35,27 @@ CHANNELS = ['--override-channels', '--strict-channel-priority',
 MODEL_EXTENSIONS = {'PSCU': ['pointnet2_ops._ext'],
                     'PU-DT': ['pointnet2_ops._ext', 'emd', 'knn'],
                     'PU-GAT': ['pointnet2._ext', 'emd_cuda', 'knn']}
+
+@contextmanager
+def training_lock(wait=False):
+    """Wait before imports, compilation or runtime mutation if training is active."""
+    from sample_train_val import output_lock
+    lock = ROOT/'compare/.pugaussian-runtime/training.lock'
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        waiting = False
+        while True:
+            try:
+                stack.enter_context(output_lock(lock))
+                break
+            except OSError as exc:
+                if not wait or exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if not waiting:
+                    print('Waiting for current training to finish; dependency installation has not started.', flush=True)
+                    waiting = True
+                time.sleep(15)
+        yield
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -228,6 +252,8 @@ def main():
     parser.add_argument('--plan', action='store_true')
     parser.add_argument('--models', nargs='+', choices=list(MODEL_EXTENSIONS), default=list(MODEL_EXTENSIONS))
     parser.add_argument('--allow-partial', action='store_true', help='Continue with models that pass when another model fails')
+    parser.add_argument('--wait-for-training', action='store_true',
+                        help='Wait for the active training queue before installing or using CUDA')
     args = parser.parse_args()
     if args.plan or not args.install:
         print(json.dumps(dict(action='plan_only', active_environment_modified=False,
@@ -238,6 +264,10 @@ def main():
         return
     if sys.platform != 'linux':
         raise RuntimeError('Run installation on the Linux server in scdata-v3. --plan works on other platforms.')
+    with training_lock(args.wait_for_training):
+        install(args)
+
+def install(args):
     TARGET.mkdir(parents=True, exist_ok=True)
     BUILD.mkdir(parents=True, exist_ok=True)
     env = runtime_environment()
@@ -257,11 +287,7 @@ def main():
         (RUNTIME/'setup-report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     save()
     try:
-        from sample_train_val import output_lock
-        lock = ROOT/'compare/.pugaussian-runtime/training.lock'
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        with output_lock(lock):
-            install_selected(args, env, torch, report, save)
+        install_selected(args, env, torch, report, save)
     except BaseException as exc:
         report.update(state='failed', error=f'{type(exc).__name__}: {exc}')
         save()

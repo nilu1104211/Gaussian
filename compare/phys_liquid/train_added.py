@@ -3,6 +3,7 @@
 PSCU uses whole 2048/8192 frames. PU-DT and PU-GAT use the frozen shared
 256/1024 patch pool, with each publisher's original sampling/augmentation.
 Each model has a separate worker process and separate best/last/final weights.
+All selected models must pass real-data smoke before any formal worker starts.
 """
 from __future__ import annotations
 
@@ -272,7 +273,8 @@ def main():
         training='2048->8192 full frames' if model=='PSCU' else '256->1024 patches') for model in args.models]
     if args.plan:
         print(json.dumps(dict(jobs=jobs,frames={s:len(frame_rows(base,s,args.diagnostic)[1]) for s in ('train','val')},
-            automatic_real_data_smoke=True,validation='every epoch; equal sequence mean CD_sq',
+            automatic_real_data_smoke=True,all_selected_models_must_pass_smoke=True,
+            validation='every epoch; equal sequence mean CD_sq',
             gat_use_gan=not args.gat_no_gan,training_started=False),indent=2),flush=True)
         return
     from run_native_training import invoke
@@ -349,6 +351,21 @@ def main():
                     failed[model] = dict(phase='smoke' if smoke else 'training',error=str(exc),log=str(dest/'train.log'))
                     print(f'MODEL_FAILED {model}: {exc}; continuing other models.',flush=True)
                 write_json(out/'queue_status.json',dict(ready_models=ready,failed_models=failed))
+            if smoke:
+                passed = not failed and set(ready)==set(args.models)
+                gate = dict(status='passed' if passed else 'failed',required_models=args.models,
+                    passed_models=ready,failed_models=failed,formal_training_allowed=passed,
+                    policy='all selected models must pass real-data smoke before any formal training')
+                write_json(out/'smoke_gate.json',gate)
+                if not passed:
+                    (out/'completed.json').unlink(missing_ok=True)
+                    write_json(out/'queue_status.json',dict(status='blocked',reason='smoke_gate_failed',
+                        smoke_only=args.smoke_only,diagnostic=args.diagnostic,
+                        ready_models=ready,failed_models=failed,formal_training_started=False))
+                    print('FORMAL_TRAINING_BLOCKED: all selected models must pass smoke. '
+                          f'Failed models: {list(failed)}; no formal worker was started.',flush=True)
+                    raise SystemExit(1)
+                print('ALL_REAL_DATA_SMOKES_PASSED: '+', '.join(ready),flush=True)
         statuses = {model:read_json((out/'smoke'/model if args.smoke_only else out/model)/'status.json')
             for model in args.models if model not in failed}
         complete = not failed and len(statuses)==len(args.models)

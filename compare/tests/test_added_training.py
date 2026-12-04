@@ -170,7 +170,7 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(queue.aggregate_validation({0:[1],1:[3],2:[10]},
             dict(frames=[dict(sequence_id='a'),dict(sequence_id='a'),dict(sequence_id='b')])),6.)
 
-    def test_failed_smoke_does_not_block_other_models_or_claim_completion(self):
+    def exercise_queue(self, fail_model=None, fail_phase='smoke', smoke_only=False):
         import run_native_training
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -185,21 +185,64 @@ class TrainingTests(unittest.TestCase):
             def invoke(command,env,log):
                 config = queue.read_json(Path(command[command.index('--worker')+1]))
                 calls.append((config['model'],config['smoke']))
-                if config['model']=='PU-DT':
+                if config['model']==fail_model and config['smoke']==(fail_phase=='smoke'):
                     raise subprocess.CalledProcessError(1,command)
                 queue.write_json(Path(config['output'])/'status.json',dict(status='completed'))
             argv = ['train_added.py','--data-root',str(root/'data'),'--patch-root',str(cache),
                     '--run-dir',str(root/'run'),'--batch-size','2']
+            if smoke_only:
+                argv.append('--smoke-only')
+            exit_code = 0
             with patch.object(sys,'argv',argv), patch.object(queue,'full_frames',return_value={}), \
                  patch.object(queue,'prepare',return_value=manifest),patch.object(run_native_training,'invoke',side_effect=invoke):
-                with self.assertRaises(SystemExit) as failure:
+                try:
                     queue.main()
-            self.assertEqual(failure.exception.code,1)
-            self.assertEqual(calls,[('PSCU',True),('PU-DT',True),('PU-GAT',True),('PSCU',False),('PU-GAT',False)])
-            self.assertFalse((root/'run/completed.json').exists())
-            summary = queue.read_json(root/'run/queue_status.json')
-            self.assertEqual(summary['status'],'partial')
-            self.assertEqual(list(summary['failed_models']),['PU-DT'])
+                except SystemExit as failure:
+                    exit_code = failure.code
+            return dict(calls=calls,exit_code=exit_code,
+                completed=(root/'run/completed.json').exists(),
+                summary=queue.read_json(root/'run/queue_status.json'),
+                gate=queue.read_json(root/'run/smoke_gate.json'),
+                formal_dirs=[name for name in queue.MODELS if (root/'run'/name).exists()])
+
+    def test_one_failed_smoke_blocks_all_formal_models(self):
+        result = self.exercise_queue(fail_model='PU-DT')
+        self.assertEqual(result['exit_code'],1)
+        self.assertEqual(result['calls'],[('PSCU',True),('PU-DT',True),('PU-GAT',True)])
+        self.assertFalse(result['completed'])
+        self.assertEqual(result['formal_dirs'],[])
+        self.assertEqual(result['summary']['status'],'blocked')
+        self.assertFalse(result['summary']['formal_training_started'])
+        self.assertFalse(result['gate']['formal_training_allowed'])
+
+    def test_last_failed_smoke_also_blocks_previously_ready_models(self):
+        result = self.exercise_queue(fail_model='PU-GAT')
+        self.assertEqual(result['calls'],[('PSCU',True),('PU-DT',True),('PU-GAT',True)])
+        self.assertEqual(result['formal_dirs'],[])
+        self.assertEqual(result['gate']['passed_models'],['PSCU','PU-DT'])
+        self.assertFalse(result['gate']['formal_training_allowed'])
+
+    def test_all_smokes_pass_before_serial_formal_training(self):
+        result = self.exercise_queue()
+        self.assertEqual(result['exit_code'],0)
+        self.assertEqual(result['calls'],[(name,True) for name in queue.MODELS]
+                         +[(name,False) for name in queue.MODELS])
+        self.assertTrue(result['completed'])
+        self.assertEqual(result['summary']['status'],'completed')
+        self.assertTrue(result['gate']['formal_training_allowed'])
+
+    def test_smoke_only_never_starts_formal_training(self):
+        result = self.exercise_queue(smoke_only=True)
+        self.assertEqual(result['calls'],[(name,True) for name in queue.MODELS])
+        self.assertEqual(result['formal_dirs'],[])
+        self.assertTrue(result['summary']['smoke_only'])
+
+    def test_formal_failure_after_gate_is_recorded_and_next_model_runs(self):
+        result = self.exercise_queue(fail_model='PU-DT',fail_phase='training')
+        self.assertTrue(result['gate']['formal_training_allowed'])
+        self.assertEqual(result['calls'][-3:],[(name,False) for name in queue.MODELS])
+        self.assertEqual(result['summary']['status'],'partial')
+        self.assertFalse(result['completed'])
 
 
 if __name__=='__main__':
