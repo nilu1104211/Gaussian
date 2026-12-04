@@ -1,5 +1,9 @@
 # Source only: datasets, checkpoints, experiment outputs and platform binaries stay local.
 data/
+# PU-GAT keeps Python dataset code inside data/; keep the assets ignored.
+!PU-GAT-main/data/
+PU-GAT-main/data/*
+!PU-GAT-main/data/*.py
 output/
 pretrain/
 pretrained_model/

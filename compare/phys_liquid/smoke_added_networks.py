@@ -138,6 +138,10 @@ def model_smoke(torch, model):
     else:
         from upsampling.networks import Generator, Discriminator
         from upsampling.loss.loss import Loss
+        # This native Python source must also survive the Git upload. Import it
+        # during setup, before the real-data training queue starts.
+        from data.data_loader import PUNAN_Dataset
+        configuration_notes.append('Native PUNAN_Dataset module import verified.')
         net = Generator().cuda().train()
         discriminator = Discriminator({}, in_channels=3).cuda().train()
         points = torch.rand(2, 3, 256, device='cuda')
