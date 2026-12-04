@@ -11,6 +11,31 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RUNTIME = ROOT/'compare/.physliquid-runtime/added_networks'
 
+def interpolation_checks(torch, ops):
+    """Check gather/scatter adjoints with unequal sizes and repeated indices."""
+    for source_count, target_count in ((64,17), (17,64), (17,17)):
+        print(f'Checking three_interpolate forward/backward: {source_count} -> {target_count}', flush=True)
+        features = torch.rand(2, 4, source_count, device='cuda', requires_grad=True)
+        first = torch.arange(target_count, device='cuda') % source_count
+        # Repeated indices must accumulate; include the last source index to
+        # expose wrong strides when the source and target sizes differ.
+        indices = torch.stack((first, first, torch.full_like(first, source_count-1)), -1)
+        indices = indices.to(torch.int32)[None].repeat(2,1,1).contiguous()
+        weights = torch.rand(2, target_count, 3, device='cuda')
+        weights = (weights/weights.sum(-1, keepdim=True)).contiguous()
+        actual = ops.three_interpolate(features, indices, weights)
+        torch.cuda.synchronize()  # Attribute asynchronous faults to this operator.
+        reference = torch.gather(features[:, :, None].expand(-1,-1,target_count,-1), 3,
+            indices.long()[:,None].expand(-1,4,-1,-1))
+        reference = (reference*weights[:,None]).sum(-1)
+        torch.testing.assert_close(actual, reference)
+        upstream = torch.randn_like(actual)
+        gradient, = torch.autograd.grad((actual*upstream).sum(), features)
+        torch.cuda.synchronize()
+        expected, = torch.autograd.grad((reference*upstream).sum(), features)
+        torch.testing.assert_close(gradient, expected)
+    return True
+
 def operator_checks(torch, model=None):
     torch.manual_seed(123)
     if model != 'PSCU':
@@ -59,16 +84,7 @@ def operator_checks(torch, model=None):
         expected, ids = torch.cdist(query, xyz, compute_mode='donot_use_mm_for_euclid_dist').topk(3, largest=False)
         torch.testing.assert_close(distances, expected, rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(nearest.long(), ids)
-        weights = torch.rand(2, 17, 3, device='cuda')
-        weights = (weights/weights.sum(-1, keepdim=True)).contiguous()
-        interpolated = ops.three_interpolate(grouped_features, nearest, weights)
-        reference = torch.gather(grouped_features[:, :, None].expand(-1, -1, 17, -1), 3,
-                                 nearest.long()[:, None].expand(-1, 8, -1, -1))
-        reference = (reference*weights[:, None]).sum(-1)
-        torch.testing.assert_close(interpolated, reference)
-        a, = torch.autograd.grad(interpolated.square().sum(), grouped_features, retain_graph=True)
-        b, = torch.autograd.grad(reference.square().sum(), grouped_features)
-        torch.testing.assert_close(a, b)
+        interpolation_checks(torch, ops)
         centers = xyz[:, :10].contiguous()
         ball = ops.ball_query(.5, 8, xyz, centers)
         assert ball.shape == (2, 10, 8)
