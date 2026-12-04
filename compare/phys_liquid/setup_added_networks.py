@@ -170,7 +170,39 @@ def render_setup(specs):
             ' ext_modules=[CUDAExtension(**spec, extra_compile_args={"cxx":["-O2"],"nvcc":["-O2"]}) for spec in specs],\n'
             ' cmdclass={"build_ext":BuildExtension.with_options(use_ninja=True)})\n')
 
+def stage_colliding_sources(spec):
+    """Give same-stem C++/CUDA files distinct Unix object targets.
+
+    BuildExtension uses distutils object_filenames for setup.py builds, which
+    maps both knn.cpp and knn.cu to knn.o. Stage byte-identical copies only for
+    collisions; leave the pinned vendor files and installed wrappers intact.
+    """
+    groups = {}
+    for source in spec['sources']:
+        key = str(Path(source).resolve().with_suffix(''))
+        groups.setdefault(key, []).append(source)
+    collisions = {source for values in groups.values() if len(values) > 1 for source in values}
+    if not collisions:
+        return spec, []
+    directory = BUILD/'sources'/spec['name'].replace('.', '_')
+    directory.mkdir(parents=True, exist_ok=True)
+    files, includes, staged = [], list(spec['include_dirs']), []
+    for index, source in enumerate(spec['sources']):
+        original = Path(source)
+        if source not in collisions:
+            files.append(source)
+            continue
+        suffix = original.suffix
+        destination = directory/f'{index:03d}_{original.stem}_{suffix[1:]}{suffix}'
+        if not destination.is_file() or destination.read_bytes() != original.read_bytes():
+            shutil.copy2(original, destination)
+        files.append(str(destination))
+        includes.append(str(original.resolve().parent))
+        staged.append(dict(original=str(original), build_source=str(destination), sha256=sha(original)))
+    return dict(spec, sources=files, include_dirs=list(dict.fromkeys(includes))), staged
+
 def build_extension(spec, env):
+    spec, staged = stage_colliding_sources(spec)
     label = spec['name'].replace('.', '_')
     setup = BUILD/f'setup-{label}.py'
     setup.write_text(render_setup([spec]), encoding='utf-8')
@@ -187,7 +219,7 @@ def build_extension(spec, env):
         code = process.wait()
     if code:
         raise RuntimeError(f"{spec['name']} build failed; first compiler errors are in {log}")
-    return dict(passed=True, log=str(log))
+    return dict(passed=True, log=str(log), staged_sources=staged)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -15,6 +16,56 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 class SetupTests(unittest.TestCase):
+    def test_same_stem_cpp_cuda_have_distinct_unix_object_files(self):
+        # Exercise the same Unix object-name mapping used by setup.py, rather
+        # than JIT's different .cuda.o mapping. No CUDA compiler is needed.
+        from setuptools._distutils.unixccompiler import UnixCCompiler
+        compiler = UnixCCompiler()
+        compiler.src_extensions = [*compiler.src_extensions, '.cu']
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cpp, cuda = root/'knn.cpp', root/'knn.cu'
+            cpp.write_bytes(b'// original bindings\n')
+            cuda.write_bytes(b'// original kernel\n')
+            spec = dict(name='knn',sources=[str(cpp),str(cuda)],include_dirs=['existing/include'])
+            old_objects = compiler.object_filenames(spec['sources'], output_dir=str(root/'objects'))
+            self.assertEqual(old_objects[0],old_objects[1])
+            with patch.object(MODULE,'BUILD',root/'build'):
+                actual, staged = MODULE.stage_colliding_sources(spec)
+                again, _ = MODULE.stage_colliding_sources(spec)
+            objects = compiler.object_filenames(actual['sources'],output_dir=str(root/'objects'))
+            self.assertEqual(len(objects),len(set(objects)))
+            self.assertEqual(actual,again)
+            self.assertEqual(spec['sources'],[str(cpp),str(cuda)])
+            self.assertEqual(len(staged),2)
+            for old,new in zip(spec['sources'],actual['sources']):
+                self.assertEqual(Path(old).read_bytes(),Path(new).read_bytes())
+            self.assertIn(str(root.resolve()),actual['include_dirs'])
+
+    def test_noncolliding_sources_keep_original_build_paths(self):
+        spec = dict(name='emd',sources=['/source/emd.cpp','/source/emd_cuda.cu'],include_dirs=[])
+        actual, staged = MODULE.stage_colliding_sources(spec)
+        self.assertIs(actual,spec)
+        self.assertEqual(staged,[])
+
+    def test_knn_build_uses_staged_copies_of_pinned_sources(self):
+        vendor = MODULE.HERE/'vendor/knn_cuda/csrc/cuda'
+        spec = dict(name='knn',sources=[str(vendor/'knn.cpp'),str(vendor/'knn.cu')],include_dirs=[])
+        with tempfile.TemporaryDirectory() as folder:
+            build = Path(folder)/'build'
+            process = SimpleNamespace(stdout=[],wait=lambda:0)
+            with patch.object(MODULE,'BUILD',build),patch.object(MODULE.subprocess,'Popen',return_value=process):
+                report = MODULE.build_extension(spec,{})
+            tree = ast.parse((build/'setup-knn.py').read_text(encoding='utf-8'))
+            assignment = next(node for node in tree.body if isinstance(node,ast.Assign)
+                              and any(isinstance(target,ast.Name) and target.id=='specs' for target in node.targets))
+            rendered = ast.literal_eval(assignment.value)[0]
+            self.assertEqual(len(report['staged_sources']),2)
+            self.assertNotEqual(Path(rendered['sources'][0]).stem,Path(rendered['sources'][1]).stem)
+            for original,staged in zip(spec['sources'],rendered['sources']):
+                self.assertEqual(Path(original).read_bytes(),Path(staged).read_bytes())
+            self.assertTrue(report['passed'])
+
     def test_all_installs_have_a_private_prefix_or_target(self):
         with patch.object(MODULE, 'conda_executable', return_value='/example/conda'):
             command = MODULE.toolchain_command('create', MODULE.CUDA_PACKAGES)
