@@ -93,6 +93,19 @@ metrics_unified_v1/
 
 ANCF-Net与Grad-PU仍保留历史选模和原整帧推理设置，局部验证的步长尺度问题会记录在协议中。此入口不按测试结果调整步长或更换权重。MCFE、共同厚度区域随参评集合改变，后续新增模型或换权重时应在新目录重算整组结果。
 
+## 加入训练后的 PUCRN-Fluid
+
+`our/PUCRN-Fluid/train_and_test.py` 会在训练完成后生成新方法预测，并使用以下参数将其加入同一次统一测试：
+
+```bash
+python -B compare/phys_liquid/run_unified.py \
+  --output compare/phys-liquid-runs/pucrn-fluid-v1/consensus-fps-unified-best-v1 \
+  --extra-prediction PUCRN-Fluid=/completed/inference/folder \
+  --reuse-run compare/phys-liquid-runs/20261209_fluid_unified_best_v1
+```
+
+这里的 `/completed/inference/folder` 是包含该方法 `status.json`、`provenance.json` 和 `predictions` 的目录。加入新方法时要使用新输出目录，九网共同曲率与厚度区域会重新计算。完整训练后自动测试的命令见 `our/PUCRN-Fluid/README.md`。
+
 ## 代码验证
 
 CPU指标回归（不启动网络或CUDA）：

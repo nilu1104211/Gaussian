@@ -65,6 +65,26 @@ def reusable(folder,record,manifest_hash,expected,diagnostic):
         and saved['selection'].startswith('minimum_validation'))
 
 
+def parse_extra(value):
+    name,separator,folder = value.partition('=')
+    if (not separator or not folder or not name or name in ('.','..')
+            or '/' in name or '\\' in name or name in GROUPS):
+        raise argparse.ArgumentTypeError('Expected UNIQUE_MODEL=/completed/inference/folder')
+    return name,Path(folder).expanduser().resolve()
+
+
+def extra_record(name,folder,manifest_hash,expected,diagnostic):
+    saved = read(folder/'provenance.json')
+    record = dict(model=name,checkpoint=saved['checkpoint'],checkpoint_sha256=saved['checkpoint_sha256'],
+                  best_epoch=saved['epoch'],config=saved['training_config'],
+                  qualification=saved.get('inference_notes'))
+    checkpoint = Path(record['checkpoint'])
+    if (not checkpoint.is_file() or sha(checkpoint)!=record['checkpoint_sha256']
+            or not reusable(folder,record,manifest_hash,expected,diagnostic)):
+        raise ValueError(f'Expected completed, matching best-weight extra prediction: {name}')
+    return record
+
+
 def worker_command(model,record,data,run,limit):
     command = [sys.executable,'-u','-B',str(HERE/('infer_added.py' if model in ADDED else 'infer_trained.py')),
                '--model',model,'--data',str(data),'--run',str(run),'--resume']
@@ -105,12 +125,15 @@ def main():
     parser.add_argument('--models',choices=list(GROUPS),nargs='+',default=list(GROUPS))
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--reuse-run',type=Path,action='append',default=[],help='Additional inference roots to reuse after checkpoint/input checks')
+    parser.add_argument('--extra-prediction',type=parse_extra,action='append',default=[],help='Include a completed custom method in the same metric cohort: MODEL=/inference/folder')
     parser.add_argument('--no-reuse',action='store_true',help='Do not search older full-test runs (current output can still resume)')
     parser.add_argument('--preflight-only',action='store_true',help='Inspect files/hashes and print the plan; never import a model or execute CUDA')
     parser.add_argument('--limit',type=int,help='Diagnostic subset; a suffix is added to the output directory')
     args = parser.parse_args()
     if len(set(args.models))!=len(args.models) or args.workers<1 or (args.limit is not None and args.limit<1):
         parser.error('Invalid models/workers/limit')
+    if len({name for name,_ in args.extra_prediction})!=len(args.extra_prediction):
+        parser.error('Duplicate extra model name')
     args.data,args.output = args.data.resolve(),args.output.resolve()
     if args.limit:
         args.limit = min(args.limit,732)
@@ -136,7 +159,11 @@ def main():
         else:
             sources[model] = str(args.output/model)
             missing.append(model)
-    plan = dict(models=args.models,frames=args.limit or 732,diagnostic=bool(args.limit),
+    for name,folder in args.extra_prediction:
+        records[name] = extra_record(name,folder,manifest_hash,args.limit or 732,bool(args.limit))
+        sources[name] = str(folder)
+    cohort = list(records)
+    plan = dict(models=cohort,frames=args.limit or 732,diagnostic=bool(args.limit),
         data=str(args.data),output=str(args.output),manifest_sha256=manifest_hash,
         prediction_sources=sources,needs_inference=missing,
         weights={model:{key:value for key,value in record.items() if key!='config'} for model,record in records.items()},
@@ -166,7 +193,7 @@ def main():
         if args.limit:
             command += ['--limit',str(args.limit)]
         run_logged(command,args.output/'logs/metrics.log',environment)
-        dump(args.output/'status.json',dict(state='completed',models=args.models,frames=args.limit or 732,diagnostic=bool(args.limit),
+        dump(args.output/'status.json',dict(state='completed',models=cohort,frames=args.limit or 732,diagnostic=bool(args.limit),
             summary=str(args.output/'metrics_unified_v1/summary.csv')))
         print(f"Results: {args.output/'metrics_unified_v1/summary.csv'}",flush=True)
     except BaseException as exc:

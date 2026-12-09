@@ -2,6 +2,28 @@
 
 输入为每帧 2048 个观测点，最终输出 8192 点。目标是在尽量降低 CD 的同时，重点降低 MCFE 和三轴尺寸误差。下列命令从仓库根目录运行，使用原来训练 Phys-Liquid PU-CRN 的 Python 环境。
 
+## 训练完成后自动统一测试
+
+服务器拉取代码后执行以下一条训练命令，即可训练主方法 `consensus` 并在完成后自动测试：
+
+```bash
+conda activate scdata-v3
+cd /home/zk/Gaussian
+git pull --ff-only origin main
+python -B our/PUCRN-Fluid/train_and_test.py \
+  --variant consensus --epochs 100 --batch-size 64 --workers 4
+```
+
+流程为同批大小的两批训练检查、正式训练100轮、按验证CD选择 `best.pth`、完整732帧测试。新方法默认固定使用 `fps` 合并，与原PU-CRN结构对照一致。接着复用已核验的八个对比网络预测；缺少的预测会补跑；九个方法统一计算 CD、HD、P2F、P2M、MCFE、尺寸误差、厚度误差和双侧恢复率。CD/HD/P2F直接沿用此前PU-Gaussian统一实现，其他五项沿用流体共同尺度和共同有效区域。
+
+默认训练目录为 `compare/phys-liquid-training-runs/pucrn-fluid-v1/consensus`，九网主表为：
+
+```text
+compare/phys-liquid-runs/pucrn-fluid-v1/consensus-fps-unified-best-v1/metrics_unified_v1/summary.csv
+```
+
+中断后原命令重跑即可续训或续测。训练已完成时会跳过训练，不重新保存或改变已有best权重。`--print-commands` 只显示将运行的步骤。需要其他合并方式时显式指定 `--merge anchored` 或 `--merge supported`，在验证集确定方式后固定用于测试。变更批大小应使用新训练目录，并保持同组结构对照预算一致。
+
 ## 网络改动
 
 主干来自本仓库实际训练 E0 的 [PU-CRN 实现](../PU-GCSNet/network/PUCRN.py)，训练采样使用 [PU-CRN 的原始数据增强](../../baseline/3DVision-main/PointUpsampling/PUCRN/data.py)。[新主干](network/PUCRN.py) 保留第一级扩点和第三级坐标精修，第二级可以切换以下四种结构。训练块依次为 256 → 512 → 1024 → 1024 点。
