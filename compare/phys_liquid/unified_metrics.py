@@ -31,6 +31,8 @@ GEOMETRY_FIELDS = (
     'MCFE','HighCurv_MCFE','MCFE_3h','MCFE_5h','MCFE_8h','MCFE_common_valid_fraction',
     'extent_RMSE_percent','extent_MAE_x_percent','extent_MAE_y_percent','extent_MAE_z_percent',
     'extent_signed_delta_x_percent','extent_signed_delta_y_percent','extent_signed_delta_z_percent',
+    'extent_lower_x_percent','extent_lower_y_percent','extent_lower_z_percent',
+    'extent_upper_x_percent','extent_upper_y_percent','extent_upper_z_percent',
     'CD_fixed_L_x1000','HD_fixed_L_percent','P2F_fixed_L_x1000',
     'NN_CV','duplicate_fraction','Fscore_0p005L','Fscore_0p01L','Fscore_0p02L')
 THICKNESS_FIELDS = ('recovery','MAE_L','relative_MAE','common_MAE_L','common_relative_MAE')
@@ -136,7 +138,9 @@ def evaluate_frame(job):
         raise ValueError('No positive-area mesh faces')
     scene = scene_in_saved_coordinates(vertices,faces,center,scale)
     mesh_distance = TriangleDistance((vertices-origin)/length,faces)
-    mesh_span = np.ptp(vertices[np.unique(faces)],axis=0)/length
+    mesh_points = vertices[np.unique(faces)]
+    mesh_span = np.ptp(mesh_points,axis=0)/length
+    mesh_lo, mesh_hi = (mesh_points.min(0)-origin)/length, (mesh_points.max(0)-origin)/length
     gt_L = (gt_saved.astype(np.float64)*scale+center-origin)/length
     gt_tree = cKDTree(gt_L)
     clouds = {}
@@ -156,6 +160,7 @@ def evaluate_frame(job):
             forward, backward = gt_tree.query(xyz)[0],tree.query(gt_L)[0]
             nn = tree.query(xyz,k=2)[0][:,1]
             span_error = np.ptp(xyz,axis=0)-mesh_span
+            lower_error, upper_error = xyz.min(0)-mesh_lo, xyz.max(0)-mesh_hi
             old = base['scores'][model]
             score = {key:value for key,value in old.items() if key!='CD_x1000'}
             # These primary fields call the established implementation without changing its formulas.
@@ -171,6 +176,8 @@ def evaluate_frame(job):
             for i,axis in enumerate('xyz'):
                 score[f'extent_MAE_{axis}_percent'] = float(abs(span_error[i])*100)
                 score[f'extent_signed_delta_{axis}_percent'] = float(span_error[i]*100)
+                score[f'extent_lower_{axis}_percent'] = float(lower_error[i]*100)
+                score[f'extent_upper_{axis}_percent'] = float(upper_error[i]*100)
             for threshold in (.005,.01,.02):
                 precision,recall = np.mean(forward<threshold),np.mean(backward<threshold)
                 score[f'Fscore_{str(threshold).replace(".","p")}L'] = float(2*precision*recall/(precision+recall)) if precision+recall else 0.
@@ -252,6 +259,7 @@ def summarize(results,models,epochs,out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data',type=Path,required=True)
+    parser.add_argument('--split',choices=('val','test'),default='test')
     parser.add_argument('--sources',type=Path,required=True,help='Mapping MODEL -> inference folder')
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--workers',type=int,default=4)
@@ -264,29 +272,31 @@ def main():
         raise ValueError('No models supplied')
     with (args.data/'sample_manifest.csv').open(encoding='utf-8-sig',newline='') as stream:
         all_rows = list(csv.DictReader(stream))
-    if (len(all_rows)!=732 or len({row['sequence_id'] for row in all_rows})!=10
-            or not all(row['status']=='success' and row['split']=='test' for row in all_rows)):
-        raise ValueError('Expected successful 732-frame test manifest')
+    expected = 810 if args.split == 'val' else 732
+    if (len(all_rows)!=expected or len({row['sequence_id'] for row in all_rows})!=10
+            or len({(r['sequence_id'],int(r['frame_id'])) for r in all_rows})!=expected
+            or not all(row['status']=='success' and row['split']==args.split for row in all_rows)):
+        raise ValueError(f'Expected successful {expected}-frame {args.split} manifest')
     rows = all_rows if not args.limit else [all_rows[int(i)] for i in np.linspace(0,len(all_rows)-1,min(args.limit,len(all_rows)))]
     manifest_hash = sha(args.data/'sample_manifest.csv')
     provenance = {}
     for model,folder in cases.items():
         status,saved = fluid.read(folder/'status.json'),fluid.read(folder/'provenance.json')
-        if (saved['model']!=model or saved['manifest_sha256']!=manifest_hash or status['state']!='completed'
+        if (saved['model']!=model or saved.get('split','test')!=args.split or saved['manifest_sha256']!=manifest_hash or status['state']!='completed'
                 or not status.get('checkpoint_unchanged') or not status.get('frozen_state_unchanged')
                 or status['checkpoint_selection']!='best.pth' or not saved['selection'].startswith('minimum_validation')
                 or status['completed']!=status['expected']):
             raise ValueError(f'Incomplete or incompatible inference: {model}')
         if status['diagnostic'] and (not args.limit or status['expected']!=len(rows)):
             raise ValueError('Diagnostic predictions cannot enter a full evaluation')
-        if not status['diagnostic'] and status['expected']!=732:
-            raise ValueError('Incomplete test manifest')
+        if not status['diagnostic'] and status['expected']!=expected:
+            raise ValueError(f'Incomplete {args.split} manifest')
         checkpoint = Path(saved['checkpoint'])
         if checkpoint.exists() and sha(checkpoint)!=saved['checkpoint_sha256']:
             raise ValueError(f'Changed weight: {model}')
         provenance[model] = saved
     configs = fluid.sequence_configuration(args.data,all_rows)
-    plan = dict(version='phys_liquid_unified_pugaussian_v1',models=list(cases),frames=len(rows),diagnostic=bool(args.limit),
+    plan = dict(version='phys_liquid_unified_pugaussian_v1',split=args.split,models=list(cases),frames=len(rows),diagnostic=bool(args.limit),
         main_columns=list(MAIN_FIELDS),directions={key:('higher' if key=='bilateral_recovery_percent' else 'lower') for key in MAIN_FIELDS},
         manifest_sha256=manifest_hash,sequence_configurations=configs,
         checkpoints={model:dict(epoch=p['epoch'],sha256=p['checkpoint_sha256'],selection=p['selection']) for model,p in provenance.items()},
@@ -307,8 +317,7 @@ def main():
             bilateral_recovery_percent='100 * recovered-both-sides / all GT-eligible probes; frame then sequence equal mean',
             thickness_common_mask=list(cases),aggregation='frame mean within sequence, then equal mean of valid sequence means',
             missing='never replace missing / invalid geometry with zero',DRE=DRE_STATUS,RVE=RVE_STATUS),
-        qualifications=['ANCF-Net and Grad-PU retain historical best weights and native full-frame update settings; validation selection has known scale issues.',
-                        'PU-GAT retains the recorded native training logic; this test does not retrain or correct its losses.',
+        qualifications=['Actual inference settings and checkpoint selection are recorded in each prediction folder.',
                         'Traditional independent-normalization CD differs from the earlier shared-L fluid CD; both are labeled separately.'],
         implementation_sha256={str(path.relative_to(ROOT)):sha(path) for path in
             (Path(__file__),HERE/'evaluate_main_metrics.py',HERE/'geometry_metrics.py',HERE/'fluid_test_common.py',

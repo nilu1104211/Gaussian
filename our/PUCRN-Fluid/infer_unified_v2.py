@@ -17,10 +17,11 @@ from retrain_common import read_json
 from sample_train_val import output_lock
 
 
-def load_best(folder, diagnostic=False):
+def load_best(folder, diagnostic=False, control=None):
     config = read_json(folder/'config.json')
-    if config.get('architecture') != 'PUCRN-Fluid-v2':
-        raise ValueError('Expected a PUCRN-Fluid v2 training run')
+    architecture = config.get('architecture', 'PUCRN-Fluid-v1')
+    if architecture not in ('PUCRN-Fluid-v1','PUCRN-Fluid-v2','PUCRN-Fluid6'):
+        raise ValueError(f'Unknown PUCRN architecture: {architecture}')
     if (config['smoke'] or config.get('dataset_diagnostic')) and not diagnostic:
         raise ValueError('Full testing requires formal training weights')
     for relative,expected in config['sources'].items():
@@ -45,7 +46,20 @@ def load_best(folder, diagnostic=False):
         point_ops._cuda_ops=None
     elif point_ops._cuda_ops is None:
         raise RuntimeError('The recorded CUDA PointNet backend is unavailable')
-    net = CRNet(config['variant']).cuda().eval().requires_grad_(False)
+    if control:
+        if architecture != 'PUCRN-Fluid-v1' or config['variant'] != 'consensus':
+            raise ValueError('Frozen landing controls require the v1 consensus weights')
+        from PUCRN_surface_refine import CRNet as SurfaceRefine, HalfNormalControl
+        net = HalfNormalControl() if control == 'half_normal' else SurfaceRefine()
+    elif architecture == 'PUCRN-Fluid6':
+        from train_fluid6 import MODELS
+        net = MODELS[config['variant']]()
+    elif architecture == 'PUCRN-Fluid-v1':
+        from network.PUCRN import CRNet as V1
+        net = V1(config['variant'])
+    else:
+        net = CRNet(config['variant'])
+    net = net.cuda().eval().requires_grad_(False)
     loaded = net.load_state_dict(saved['model'],strict=True)
     return net,config,epoch,value,str(loaded)
 
@@ -58,19 +72,21 @@ def run(args):
     torch.backends.cudnn.allow_tf32=False
     with (args.data/'sample_manifest.csv').open(encoding='utf-8-sig',newline='') as stream:
         rows=list(csv.DictReader(stream))
-    if (len(rows)!=732 or len({row['sequence_id'] for row in rows})!=10
-            or not all(row['status']=='success' and row['split']=='test' for row in rows)):
-        raise ValueError('Expected complete 732-frame test split')
+    expected = 810 if args.split == 'val' else 732
+    if (len(rows)!=expected or len({row['sequence_id'] for row in rows})!=10
+            or len({(r['sequence_id'],int(r['frame_id'])) for r in rows})!=expected
+            or not all(row['status']=='success' and row['split']==args.split for row in rows)):
+        raise ValueError(f'Expected complete {expected}-frame {args.split} split')
     if args.limit:
         rows=[rows[int(i)] for i in np.linspace(0,len(rows)-1,min(args.limit,len(rows)))]
     folder=args.run/args.name
     status_path=folder/'status.json'
     started=time.perf_counter()
-    net,config,epoch,value,loaded=load_best(args.training, diagnostic=bool(args.limit))
+    net,config,epoch,value,loaded=load_best(args.training, diagnostic=bool(args.limit), control=args.v1_control)
     checkpoint=args.training/'best.pth'
     provenance=dict(model=args.name,checkpoint=str(checkpoint.resolve()),checkpoint_sha256=sha(checkpoint),
         epoch=epoch,selection='minimum_validation_patch_CD',selection_validation_patch_CD=value,
-        checkpoint_kind='best',training_config=config,strict_load=loaded,variant=config['variant'],merge=args.merge,
+        checkpoint_kind='best',training_config=config,strict_load=loaded,variant=config['variant'],merge=args.merge,split=args.split,
         effective_backend=config['pointnet_backend'],manifest_sha256=sha(args.data/'sample_manifest.csv'),
         diagnostic=bool(args.limit),torch=str(torch.__version__),cuda=torch.version.cuda,
         gpu=torch.cuda.get_device_name(0),numpy=np.__version__,inference_script_sha256=sha(__file__),
@@ -78,6 +94,10 @@ def run(args):
         checkpoint_training_domain='PUCRN-Fluid three-stage CD, structure-only experiment',
         inference_notes=['24 overlapping 256-point patches -> native 8192-point full-frame merge.',
                          'Merge mode fixed before test; no test-based selection or additional loss.'])
+    if args.v1_control:
+        provenance['v1_frozen_landing_control'] = args.v1_control
+        for p in (HERE/'fluid6_model.py', HERE/'PUCRN_surface_refine.py'):
+            provenance['inference_sources'][str(p.relative_to(ROOT))] = sha(p)
     if (folder/'provenance.json').exists() and read_json(folder/'provenance.json')!=provenance:
         raise ValueError('Existing prediction provenance differs; use a fresh test output')
     dump(folder/'provenance.json',provenance)
@@ -134,11 +154,16 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--training',required=True,type=Path)
     parser.add_argument('--data',required=True,type=Path)
+    parser.add_argument('--split',choices=('val','test'),default='test')
+    parser.add_argument('--v1-control',choices=('half_normal','surface_residual'),
+                        help='Validation-only landing ablation with the same frozen v1 checkpoint')
     parser.add_argument('--run',required=True,type=Path)
     parser.add_argument('--name',default='PUCRN-Fluid-v2')
     parser.add_argument('--merge',choices=('fps','anchored','supported'),default='fps')
     parser.add_argument('--limit',type=int)
     args=parser.parse_args()
+    if args.v1_control and args.split != 'val':
+        parser.error('--v1-control is a validation-only comparison')
     if args.limit is not None and args.limit<1:
         parser.error('--limit must be positive')
     if not args.name or args.name in ('.','..') or '/' in args.name or '\\' in args.name:
