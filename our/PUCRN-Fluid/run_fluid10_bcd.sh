@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux launcher. Reuse the serial GPU queue and the Fluid9 Python/data environment.
+# Linux launcher. Use the selected Python environment without the old PU overlays.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -13,12 +13,15 @@ epochs=100
 group=all
 stage=all
 background=0
+check_env=0
 extra=()
 usage() {
+    echo "       bash $0 --check-env"
     echo "Usage: bash $0 [--epochs 10|20|...|100] [--group all|B|C|D] [--stage all|train|train-val|validate|test] [--smoke] [--background]"
 }
 while (( $# )); do
     case "$1" in
+        --check-env) check_env=1 ;;
         --background) background=1 ;;
         --smoke) extra=(--smoke); folder="$out/smoke" ;;
         --group|--stage|--epochs)
@@ -37,6 +40,12 @@ done
 [[ "$epochs" =~ ^([1-9]0|100)$ && "$group" =~ ^(all|B|C|D)$ && "$stage" =~ ^(all|train|train-val|validate|test)$ ]] || { usage >&2; exit 2; }
 [[ "${FLUID10_DETERMINISTIC:-0}" =~ ^[01]$ ]] || { echo "Expected FLUID10_DETERMINISTIC=0 or 1" >&2; exit 2; }
 [[ -x "$py" ]] || { echo "Python not found: $py" >&2; exit 1; }
+unset PYTHONPATH
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+if (( check_env )); then
+    exec "$py" -B -u "$here/fluid10_check_env.py"
+fi
 command -v flock >/dev/null || { echo "Linux flock is required" >&2; exit 1; }
 for file in "$here"/fluid10_{direction,geometry,objective,train,validate,evaluate,queue}.py \
             "$here"/fluid9_{direction,validate,evaluate,queue}.py \
@@ -50,9 +59,6 @@ if [[ "$folder" == "$out" && ( "$stage" == all || "$stage" == test ) && ! -r "$p
 fi
 mkdir -p "$runs" "$folder"
 log="$folder/queue.log"
-export PYTHONPATH="$repo/compare/.pugaussian-runtime/python:$repo/compare/.physliquid-runtime/python${PYTHONPATH:+:$PYTHONPATH}"
-export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
-export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 exec 9>>"$folder/launcher.lock"
 flock -n 9 || { echo "Fluid10 already running. No second job queued. Log: $log"; exit 0; }
 cmd=(flock "$runs/gradpu_l3.lock" "$py" -B -u "$here/fluid10_queue.py"

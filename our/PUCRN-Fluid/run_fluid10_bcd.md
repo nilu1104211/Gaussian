@@ -89,6 +89,14 @@ done
 
 ## 环境
 
+启动脚本只在自己的进程及子进程中清除 PYTHONPATH，并禁用用户级 Python 包。训练、整帧验证和测试采用同一解释器，不再追加旧 PU-Gaussian 和 Phys-Liquid 运行目录。服务器更新代码后可在仓库根目录执行以下检查。
+
+```bash
+bash our/PUCRN-Fluid/run_fluid10_bcd.sh --check-env
+```
+
+出现 FLUID10_ENV_OK 表示训练、验证、测试入口导入成功，三组模型已用合成点云完成 GPU 前向、反向和推理，Open3D 距离、射线及占据查询也通过。检查不读取训练数据或历史权重，不启动训练，不删除文件。正式数据和批量训练另用 --smoke 检查。此检查仅覆盖 B/C/D。旧 PU-Gaussian 自身的 CUDA 扩展和数据缓存仍由其原流程管理。
+
 脚本默认使用 /home/zk/anaconda3/envs/scdata-v3/bin/python 和 /home/zk/fluid_resampling/processed。允许覆盖 PYTHON_BIN、DATA_ROOT（脚本追加 /processed）、FLUID10_OUT、VAL_WORKERS（默认 2）、METRIC_WORKERS（默认 4）。与旧队列共用 gradpu_l3.lock。同一输出目录禁止混合不同训练配置。
 
 默认沿用 G2 的随机种子和 GPU 设置，浮点运算未必逐位复现。如需开启 PyTorch 确定性算法，在首次训练前执行 `export FLUID10_DETERMINISTIC=1`，所有组和续训均保持该值。此设置可能降低速度。断点保存模型、优化器、调度器、随机状态、梯度标定及轮次历史。中途退出会从最近一次已保存的整轮恢复。
