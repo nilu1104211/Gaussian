@@ -55,4 +55,10 @@ PU=n_compare/PUFM-main/run_fluid.py
 "$PY" -u "$PU" metrics --with-b
 ```
 
-仅评测 PUFM 时去掉 `--with-b`。要运行无注意力的基础版，给各阶段加 `--model pufm`，结果会写入独立目录。更改已有训练配置时请用 `--run` 指定新目录。默认从项目现有运行环境加载 pointops、Chamfer 和其他依赖。Linux 首次运行会优先使用 `compare/.physliquid-runtime/added_networks/toolchain` 编译作者的 EMD 为独立扩展 `pufm_emd_128`，不替换其他网络的 EMD。
+仅评测 PUFM 时去掉 `--with-b`。要运行无注意力的基础版，给各阶段加 `--model pufm`，结果会写入独立目录。更改已有训练配置时请用 `--run` 指定新目录。
+
+## Linux CUDA 扩展
+
+程序优先复用现有的 pointops 和 Chamfer 扩展。需要编译时，训练和单独测试均会查找项目的 CUDA 工具链及 Python 环境内的 NVIDIA 头文件。作者的 EMD 单独编译为 `pufm_emd_128`。
+
+如果旧版在 `pointops_api.cpp` 报 `cusparse.h: No such file or directory`，拉取更新后重新启动即可。新版在无法加载现有 pointops 时，把编译副本放入 `compare/.physliquid-runtime/pufm/pointops_src`，只引用所需的 CUDA 流接口，再编译为 `pufm_pointops`。无需清理旧编译目录或更换 PyTorch。首次编译可能需要几分钟，日志出现 `pointops` 及扩展路径表明已加载。

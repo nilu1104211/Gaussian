@@ -1,4 +1,5 @@
 """Phys-Liquid adapter to the unmodified Holmes-Alan/PUFM modules."""
+import importlib
 import math
 import os
 from contextlib import contextmanager, nullcontext
@@ -13,30 +14,80 @@ ROOT = HERE.parents[1]
 RUNTIME = ROOT / "compare/.physliquid-runtime/added_networks"
 
 
+def _pointops_sources(destination):
+    """Stage upstream kernels without the unused cuSPARSE/cuBLAS header dependency."""
+    src = HERE / "models/pointops/src"
+    sources = []
+    for path in sorted(src.rglob("*")):
+        if path.suffix not in {".h", ".cpp", ".cu"}:
+            continue
+        data = path.read_bytes()
+        # Pointops only needs the CUDA stream API. CUDAContext.h also pulls in
+        # cusparse.h, cublas_v2.h and cusolverDn.h even for a stream-only caller.
+        data = data.replace(b"<ATen/cuda/CUDAContext.h>", b"<c10/cuda/CUDAStream.h>")
+        data = data.replace(b"at::cuda::getCurrentCUDAStream", b"c10::cuda::getCurrentCUDAStream")
+        target = destination / path.relative_to(src)
+        if not target.exists() or target.read_bytes() != data:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        if path.suffix != ".h":
+            sources.append(str(target))
+    return sources
+
+
+def _linux_extensions(training):
+    from setup_added_networks import header_directories
+    other = ROOT / "compare/.pugaussian-runtime/toolchain"
+    prefix = RUNTIME / "toolchain"
+    if not (prefix / "bin/nvcc").is_file() and (other / "bin/nvcc").is_file():
+        prefix = other
+    if (prefix / "bin/nvcc").is_file():
+        gxx = prefix / "bin/x86_64-conda-linux-gnu-g++"
+        if not gxx.exists():
+            gxx = prefix / "bin/x86_64-conda-linux-gnu-c++"
+        os.environ.update(CUDA_HOME=str(prefix), CUDA_PATH=str(prefix),
+                          CC=str(prefix / "bin/x86_64-conda-linux-gnu-gcc"),
+                          CXX=str(gxx), CUDAHOSTCXX=str(gxx),
+                          PATH=str(prefix / "bin") + os.pathsep + os.environ["PATH"])
+    os.environ.setdefault("MAX_JOBS", "2")
+    arch = torch.cuda.get_device_capability()
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{arch[0]}.{arch[1]}")
+    from torch.utils.cpp_extension import load
+    includes = list(dict.fromkeys(str(d) for base in (prefix, Path(sys.prefix), other)
+                                  for d in header_directories(base)))
+
+    def build(name, sources):
+        print(f"Building {name} with CUDA_HOME={os.getenv('CUDA_HOME')}", flush=True)
+        return load(name, sources, extra_include_paths=includes, extra_cuda_cflags=["-O2"])
+
+    # Load before the upstream wrappers. Their fallback JIT omits the private
+    # include paths, writes into src/ and is also reached by standalone testing.
+    try:
+        ops = importlib.import_module("pointops_cuda")
+        if not all(hasattr(ops, name) for name in
+                   ("ballquery_cuda", "furthestsampling_cuda", "knnquery_heap_cuda")):
+            raise ImportError("pointops_cuda lacks the PUFM API")
+    except (ImportError, OSError) as exc:
+        print(f"Prebuilt pointops unavailable ({exc}). Using private PUFM build.", flush=True)
+        sources = _pointops_sources(RUNTIME.parent / "pufm/pointops_src")
+        sys.modules["pointops_cuda"] = build("pufm_pointops", sources)
+    if training:
+        source = HERE / "emd_assignment/emd_assignment"
+        sys.modules["emd"] = build("pufm_emd_128", [str(source / f) for f in ("emd.cpp", "emd_cuda.cu")])
+        try:
+            importlib.import_module("chamfer_3D")
+        except (ImportError, OSError):
+            source = HERE / "Chamfer3D"
+            sys.modules["chamfer_3D"] = build("pufm_chamfer", [str(source / f) for f in
+                                                             ("chamfer_cuda.cpp", "chamfer3D.cu")])
+
+
 def cuda_modules(training):
     """Use the existing pointops ABI. Isolate PUFM's 128-thread EMD from PU-DT's emd."""
     if not torch.cuda.is_available():
         raise RuntimeError("PUFM requires CUDA. Use the existing GPU PyTorch environment.")
-    if sys.platform.startswith("linux") and training:
-        from setup_added_networks import header_directories
-        prefix = RUNTIME / "toolchain"
-        if (prefix / "bin/nvcc").is_file():
-            gxx = prefix / "bin/x86_64-conda-linux-gnu-g++"
-            if not gxx.exists():
-                gxx = prefix / "bin/x86_64-conda-linux-gnu-c++"
-            os.environ.update(CUDA_HOME=str(prefix), CUDA_PATH=str(prefix),
-                              CC=str(prefix / "bin/x86_64-conda-linux-gnu-gcc"),
-                              CXX=str(gxx), CUDAHOSTCXX=str(gxx),
-                              PATH=str(prefix / "bin") + os.pathsep + os.environ["PATH"])
-        os.environ.setdefault("MAX_JOBS", "2")
-        arch = torch.cuda.get_device_capability()
-        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{arch[0]}.{arch[1]}")
-        from torch.utils.cpp_extension import load
-        source = HERE / "emd_assignment/emd_assignment"
-        emd = load("pufm_emd_128", [str(source / f) for f in ("emd.cpp", "emd_cuda.cu")],
-                   extra_include_paths=[str(d) for d in header_directories(prefix)],
-                   extra_cuda_cflags=["-O2"])
-        sys.modules["emd"] = emd
+    if sys.platform.startswith("linux"):
+        _linux_extensions(training)
     if training:
         import emd
         print("EMD", emd.__file__, flush=True)
