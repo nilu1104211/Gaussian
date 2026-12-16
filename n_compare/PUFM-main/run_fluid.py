@@ -35,7 +35,7 @@ def parse():
     parser.add_argument("--patches", type=Path)
     parser.add_argument("--run", type=Path)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--val-every", type=int, default=1)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--no-recompute", action="store_true",

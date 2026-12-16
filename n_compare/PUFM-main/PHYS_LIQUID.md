@@ -20,12 +20,12 @@ tail -f "$out/run.log"
 
 ## 与官方代码的对应关系
 
-[AAAI 论文](https://ojs.aaai.org/index.php/AAAI/article/view/37685)未明确给出实际训练轮数。[训练入口](https://github.com/Holmes-Alan/PUFM/blob/c8b28c6e956de8265f7fed59b99cbf64cbca6f3a/train_pufm.py#L199-L226)通过 `reset_model_args` 覆盖 `args/pufm_args.py` 的通用默认值。下表对应官方入口最终生效的设置。实际发布的预训练权重在哪一轮取得，不能从默认值推断。
+流体实验默认训练 **100 轮**。[官方训练入口](https://github.com/Holmes-Alan/PUFM/blob/c8b28c6e956de8265f7fed59b99cbf64cbca6f3a/train_pufm.py#L199-L226)通过 `reset_model_args` 将训练轮数设为 500。[AAAI 论文](https://ojs.aaai.org/index.php/AAAI/article/view/37685)未明确给出实际训练轮数。已启动的进程仍按原配置运行。若旧目录已保存 500 轮配置，新实验可加 `--run compare/phys-liquid-runs/fluid12-pufm/pufm_w_attn_e100` 单独保存。
 
 | 项目 | 流体默认值 |
 | --- | --- |
 | 模型 | PUFM_w_attn，从头训练 |
-| 轮数、每批样本、随机种子 | 500、128、21 |
+| 轮数、每批样本、随机种子 | 100、128、21 |
 | 训练加载 | 4 个 worker，打乱顺序，保留最后的不足批次 |
 | 优化 | Adam，固定学习率 0.0001，默认 betas，无权重衰减 |
 | 输入 | 原版 PUDataset 归一化及增强，从目标 1,024 点随机抽取 256 点 |
