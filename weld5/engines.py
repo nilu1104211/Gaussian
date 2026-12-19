@@ -1,6 +1,7 @@
 """One process per model: upstream modules have conflicting names (models, network, utils)."""
 import copy
 import importlib
+import importlib.util
 import os
 import sys
 from types import SimpleNamespace
@@ -13,6 +14,33 @@ COMMON = ROOT / "compare"
 sys.path[:0] = [str(COMMON / "phys_liquid"), str(COMMON)]
 
 
+def preload_linux_ops(name):
+    """Resolve the native aliases in this worker before importing any upstream model."""
+    required = ("pointops_cuda", "chamfer_3D") if name == "PointPAD" else ("chamfer_3D",)
+    missing = []
+    for key in required:
+        try:
+            importlib.import_module(key)
+        except (ImportError, OSError) as exc:
+            print(f"{name}: {key} unavailable ({exc})", flush=True)
+            missing.append(key)
+    if not missing:
+        return
+
+    # The two upstream pointops trees have identical kernels and bindings. PUFM
+    # removes the obsolete THC declarations and stages the modern stream headers.
+    # Import just its extension loader: importing PUFM's 'models' would shadow
+    # PointPAD/PSCU's packages for the rest of the process.
+    path = ROOT / "n_compare/PUFM-main/fluid_native.py"
+    spec = importlib.util.spec_from_file_location("_weld_native_ops", path)
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    native._linux_extensions(training="chamfer_3D" in missing)
+    for key in required:
+        module = importlib.import_module(key)
+        print(f"{name}: {key} -> {module.__file__}", flush=True)
+
+
 def setup(name):
     if name in ("PointPAD", "PSCU", "PUFM"):
         runtime = COMMON / ".physliquid-runtime"
@@ -22,6 +50,8 @@ def setup(name):
             paths.insert(0, runtime / "added_inference_windows")
         sys.path[:0] = [str(p) for p in paths if p.is_dir()]
         os.environ["PATH"] = str(runtime / "added_networks/python/bin") + os.pathsep + os.environ["PATH"]
+        if sys.platform.startswith("linux") and name in ("PointPAD", "PSCU"):
+            preload_linux_ops(name)
     sys.argv = sys.argv[:1]
 
 

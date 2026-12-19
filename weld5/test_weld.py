@@ -1,6 +1,7 @@
 """CPU data/metric checks using the unmodified local package, no model weights."""
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,6 +14,39 @@ from weldset import ROOT, WeldTrain, geometry, verify
 from score import compare_frame
 
 DATA = Path(os.environ.get("WELD_DATA", ROOT / "data/weld_split_811_v2"))
+
+
+class LinuxExtensionTests(unittest.TestCase):
+    def test_private_extensions(self):
+        import engines
+        from unittest.mock import Mock
+
+        ops = SimpleNamespace(__file__="private_pointops.so")
+        cd = SimpleNamespace(__file__="private_chamfer.so")
+        for name, missing_ops, missing_cd in (
+            ("PointPAD", False, False), ("PointPAD", True, False),
+            ("PointPAD", True, True), ("PSCU", True, True), ("PSCU", True, False),
+        ):
+            modules = {"pointops_cuda": None if missing_ops else ops,
+                       "chamfer_3D": None if missing_cd else cd}
+            def build(training):
+                sys.modules["pointops_cuda"] = ops
+                if training:
+                    sys.modules["chamfer_3D"] = cd
+
+            native = SimpleNamespace(_linux_extensions=Mock(side_effect=build))
+            with self.subTest(model=name, ops=missing_ops, cd=missing_cd), \
+                    patch.dict(sys.modules, modules), \
+                    patch.object(engines.importlib.util, "spec_from_file_location") as spec, \
+                    patch.object(engines.importlib.util, "module_from_spec", return_value=native):
+                engines.preload_linux_ops(name)
+                self.assertIs(sys.modules["chamfer_3D"], cd)
+                if name == "PointPAD":
+                    self.assertIs(sys.modules["pointops_cuda"], ops)
+                if missing_cd or (missing_ops and name == "PointPAD"):
+                    native._linux_extensions.assert_called_once_with(training=missing_cd)
+                else:
+                    spec.assert_not_called()
 
 
 class ScheduleTests(unittest.TestCase):
