@@ -164,7 +164,7 @@ def write_progress(out, rows, best_epoch, best_cd, status):
         writer.writerows(rows)
     tmp.replace(out / "epochs.csv")
     record(dict(state=status, epoch=rows[-1]["epoch"], best_epoch=best_epoch,
-                best_val_CD_x1000=best_cd), out / "status.json")
+                best_val_CD_x1000=best_cd if best_epoch else None), out / "status.json")
 
 
 def test(args, cfg, out):

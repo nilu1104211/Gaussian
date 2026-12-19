@@ -1,7 +1,10 @@
 """CPU data/metric checks using the unmodified local package, no model weights."""
 import os
 from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import h5py
 import numpy as np
@@ -10,6 +13,50 @@ from weldset import ROOT, WeldTrain, geometry, verify
 from score import compare_frame
 
 DATA = Path(os.environ.get("WELD_DATA", ROOT / "data/weld_split_811_v2"))
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_schedule_and_restart(self):
+        import worker
+        import torch
+
+        class Stub:
+            def __init__(self, *args):
+                self.net = torch.nn.Linear(1, 1)
+                self.optimizer = torch.optim.SGD(self.net.parameters(), lr=.01)
+
+            def prepare(self, *args):
+                pass
+
+            def step(self, batch, step, epoch):
+                self.epoch = epoch
+                return 1.
+
+            def finish_epoch(self):
+                pass
+
+            def extra(self):
+                return {}
+
+        marks = []
+
+        def validation(engine, root, split, limit):
+            self.assertEqual(split, "val")
+            marks.append(engine.epoch)
+            return [(None, abs(engine.epoch - 65))]
+
+        cfg = dict(batch_size=1, model="PU-CRN", epochs=100, val_every=5, seed=42)
+        args = SimpleNamespace(action="train", model="PU-CRN", data=Path("."))
+        with tempfile.TemporaryDirectory() as d, patch.object(worker, "Engine", Stub), \
+                patch.object(worker, "WeldTrain", return_value=[1]), patch.object(worker, "frames", validation), \
+                patch.object(worker.torch.cuda, "get_device_name", return_value="stub"), \
+                patch.object(worker.torch.cuda, "reset_peak_memory_stats"), patch("builtins.print"):
+            out = Path(d)
+            worker.train(args, cfg, out)
+            worker.train(args, cfg, out)
+            self.assertEqual(marks, list(range(5, 101, 5)))
+            self.assertEqual(worker.load(out / "final.pth", cfg)["epoch"], 100)
+            self.assertEqual(worker.load(out / "best.pth", cfg)["epoch"], 65)
 
 
 @unittest.skipUnless((DATA/"split.json").is_file(), "Set WELD_DATA to the v2 folder")
