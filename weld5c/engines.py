@@ -1,0 +1,213 @@
+"""One process per model: upstream modules have conflicting names (models, network, utils)."""
+import copy
+import importlib
+import importlib.util
+import os
+import sys
+import objectives
+
+from weldset import ROOT, geometry
+import numpy as np
+import torch
+
+COMMON = ROOT / "compare"
+sys.path[:0] = [str(COMMON / "phys_liquid"), str(COMMON)]
+
+
+def preload_linux_ops(name):
+    """Resolve the native aliases in this worker before importing any upstream model."""
+    required = ("pointops_cuda", "chamfer_3D") if name == "PointPAD" else ("chamfer_3D",)
+    missing = []
+    for key in required:
+        try:
+            importlib.import_module(key)
+        except (ImportError, OSError) as exc:
+            print(f"{name}: {key} unavailable ({exc})", flush=True)
+            missing.append(key)
+    if not missing:
+        return
+
+    # The two upstream pointops trees have identical kernels and bindings. PUFM
+    # removes the obsolete THC declarations and stages the modern stream headers.
+    # Import just its extension loader: importing PUFM's 'models' would shadow
+    # PointPAD/PSCU's packages for the rest of the process.
+    path = ROOT / "n_compare/PUFM-main/fluid_native.py"
+    spec = importlib.util.spec_from_file_location("_weld_native_ops", path)
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    native._linux_extensions(training="chamfer_3D" in missing)
+    for key in required:
+        module = importlib.import_module(key)
+        print(f"{name}: {key} -> {module.__file__}", flush=True)
+
+
+def setup(name):
+    if name in ("PointPAD", "PSCU", "PUFM"):
+        runtime = COMMON / ".physliquid-runtime"
+        paths = [
+            runtime / "added_networks/python",
+            COMMON / ".pugaussian-runtime/python",
+            runtime / "python",
+        ]
+        if sys.platform == "win32":
+            paths.insert(0, runtime / "added_inference_windows")
+        sys.path[:0] = [str(p) for p in paths if p.is_dir()]
+        os.environ["PATH"] = str(runtime / "added_networks/python/bin") + os.pathsep + os.environ["PATH"]
+        if sys.platform.startswith("linux") and name in ("PointPAD", "PSCU"):
+            preload_linux_ops(name)
+    sys.argv = sys.argv[:1]
+
+
+class Engine:
+    def __init__(self, cfg, root, out):
+        self.name = name = cfg["model"]
+        setup(name)
+        self.interval = cfg["decay_iter"]
+        self.adapter = self.scheduler = None
+        params = dict(
+            cfg,
+            patch_root=str(root / "train"),
+            output=str(out),
+            native_model="E0",
+            native_argument_profile="pu1k",
+            model_seed=cfg["seed"],
+            stage1_epochs=0,
+        )
+        if name == "PU-CRN":
+            from training_model import FluidAdapter
+
+            self.adapter = FluidAdapter(params)
+            self.adapter.pointnet_ops._cuda_ops = None
+        elif name == "PointPAD":
+            from extra_models import ExtraAdapter
+
+            self.adapter = ExtraAdapter(params)
+            self.adapter.test_module = importlib.import_module("test")
+        elif name == "PSCU":
+            from added_models import AddedAdapter
+
+            self.adapter = AddedAdapter(params)
+        elif name == "B":
+            sys.path.insert(0, str(ROOT / "our/PUCRN-Fluid"))
+            from fluid10_direction import build_net
+            from network import point_ops
+
+            point_ops._cuda_ops = None
+            self.net = build_net("B").cuda()
+            self.optimizer = torch.optim.Adam(self.net.parameters(), lr=1.0e-3)
+            self.scheduler = torch.optim.lr_scheduler.ExponentialLR(self.optimizer, gamma=0.7)
+        elif name == "PUFM":
+            sys.path.insert(0, str(ROOT / "n_compare/PUFM-main"))
+            import fluid_native as native
+
+            native.cuda_modules(True)
+            from emd_assignment.emd_module import emdModule
+            from models.diffusion import EMA
+
+            self.native = native
+            self.net = native.model_for("pufm_w_attn")
+            native.reduce_activation_memory(self.net)
+            self.aligner = emdModule()
+            self.optimizer = torch.optim.Adam(self.net.parameters(), lr=1.0e-4)
+            self.scaler = torch.amp.GradScaler("cuda")
+            self.ema = EMA(0.995)
+            self.shadow = copy.deepcopy(self.net).eval().requires_grad_(False)
+        else:
+            raise ValueError(name)
+        if self.adapter:
+            self.net, self.optimizer = self.adapter.net, self.adapter.optimizer
+            self.scheduler = self.adapter.scheduler
+
+    def prepare(self, loader, state):
+        if self.name == "B":
+            self.geom = geometry(loader.dataset, 42)
+            self.weight = (
+                state["extra"]["lambda_curve"]
+                if state
+                else objectives.calibrate(self.net, loader, self.geom)
+            )
+            if not np.isfinite(self.weight) or self.weight <= 0:
+                raise ValueError("Invalid L3 calibration")
+            print("B lambda_curve", self.weight, flush=True)
+        if state:
+            self.net.load_state_dict(state["model"])
+            self.optimizer.load_state_dict(state["optimizer"])
+            extra = state["extra"]
+            if self.name == "PSCU":
+                self.adapter.load_extra_state(extra)
+            elif self.name == "PUFM":
+                self.shadow.load_state_dict(extra["ema"])
+                self.ema.step = extra["ema_step"]
+                self.scaler.load_state_dict(extra["scaler"])
+            else:
+                self.scheduler.load_state_dict(extra["scheduler"])
+
+    def extra(self):
+        if self.name == "PSCU":
+            return self.adapter.extra_state()
+        if self.name == "PUFM":
+            return dict(
+                ema=self.shadow.state_dict(), ema_step=self.ema.step, scaler=self.scaler.state_dict()
+            )
+        result = dict(scheduler=self.scheduler.state_dict())
+        if self.name == "B":
+            result.update(lambda_curve=self.weight)
+        return result
+
+    def step(self, batch, step, epoch):
+        if self.name == "PUFM":
+            return objectives.flow_step(self, batch)
+        self.optimizer.zero_grad(set_to_none=True)
+        if self.name == "B":
+            cd, curve, fits = objectives.b_terms(self.net, batch, self.geom)
+            self.fits += int(fits)
+            loss = cd + self.weight * curve
+        else:
+            x, y, w = (batch[k].cuda() for k in ("input", "gt", "weight"))
+            if self.name == "PU-CRN":
+                stages, _ = self.net(x.transpose(1, 2), gt=y.transpose(1, 2))
+                loss = objectives.three_stage(stages, y, w)
+            elif self.name == "PointPAD":
+                pred, regularizer = self.net(x.transpose(1, 2).contiguous())
+                loss = 10 * objectives.dcd(pred.transpose(1, 2), y, w, self.adapter.utils.chamfer_dist)
+                if regularizer is not None:
+                    loss = loss + regularizer
+            else:
+                loss = objectives.pscu(self.net(x), y, w, self.adapter.distances)
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"{self.name} nonfinite loss at step {step}")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.net.parameters(), float("inf"), error_if_nonfinite=True)
+        self.optimizer.step()
+        if self.name in ("B", "PU-CRN") and step and step % self.interval == 0:
+            self.scheduler.step()
+        if self.name == "PSCU" and self.adapter.warmup_steps <= self.adapter.native_args["warmup_steps"]:
+            self.scheduler.step()
+            self.adapter.warmup_steps += 1
+        return loss.detach().item()
+
+    def finish_epoch(self):
+        if self.name == "B" and not self.fits:
+            raise ValueError("No valid L3 prediction fits")
+        if self.name in ("PointPAD", "PSCU"):
+            self.adapter.epoch_end()
+
+    @torch.no_grad()
+    def predict(self, x):
+        self.net.eval()
+        if self.name == "B":
+            from frame import patch_candidates, merge_frame
+
+            # Keep anchored FPS, disable Half during both selection and test.
+            y = merge_frame(x, patch_candidates(self.net, x), "anchored")
+            if not np.array_equal(y[:2048], x):
+                raise ValueError("B lost the observed points")
+        elif self.name == "PSCU":
+            y = self.net(torch.from_numpy(x).cuda()[None])[2][0].cpu().numpy()
+        elif self.name == "PUFM":
+            y = self.native.predict(self.net, x)
+        else:
+            y = self.adapter.infer(x)
+        if y.shape != (8192, 3) or not np.isfinite(y).all():
+            raise ValueError("Invalid full-frame 4x prediction")
+        return y.astype("f4", copy=False)
