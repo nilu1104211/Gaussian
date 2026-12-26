@@ -4,15 +4,21 @@
 
 ## 启动和续跑
 
+v2 把 OUNet 的训练批量从 2 调到 4，SPU-IMR 从 2 调到 8。沿用相同轮数和按轮调整的学习率，每轮参数更新次数随批量增大而减少。首次运行 v2 从第 1 轮开始，旧版的权重、日志和断点留在 `fluid22-pair-v1`，不跨版本续训。
+
 ```bash
 cd /home/zk/Gaussian
-git pull --ff-only origin main
-bash fluid22_pair/start.sh --check-only && bash fluid22_pair/start.sh --background
-out=compare/phys-liquid-runs/fluid22-pair-v1
+git pull --ff-only origin main &&
+bash fluid22_pair/start.sh --stop-v1 &&
+bash fluid22_pair/start.sh --check-only &&
+bash fluid22_pair/start.sh --background
+out=compare/phys-liquid-runs/fluid22-pair-v2
 tail -n 60 -f "$out/run.log"
 ```
 
-1. 预检读取各划分名册，分别用 4 个训练样本做 2 次更新，在 1 个验证样本上试跑。预检权重随进程释放，不写入正式断点。未训练好的 OUNet 可能无法生成 8,192 个点。预检会打印原因，正式验证有单独的完整性要求。
+`--stop-v1` 用于首次切换。它核对工作目录、解释器、模块和旧版队列锁，先停止调度进程，再停止训练或汇总进程，等待旧锁释放。旧版保留上一个完整轮次的断点，未完成的轮次会丢失。单独执行这个选项不会启动训练。
+
+1. 预检读取各划分名册，OUNet 用 8 个训练样本、SPU-IMR 用 16 个训练样本各做 2 次更新，在 1 个验证样本上试跑。预检权重随进程释放，不写入正式断点。未训练好的 OUNet 可能无法生成 8,192 个点。预检会打印原因，正式验证有单独的完整性要求。
 2. 正式队列先熔池、后流体，每套按 OUNet、SPU-IMR 的顺序各启一个独立进程。每个网络独立从头训练，选定权重后再测试。每套两网都成功后按共同有效测点汇总。任务失败会记为 failed，后续独立任务仍可进行。低磁盘空间时停止继续派发任务。
 3. Ctrl+C 只退出日志查看。查看 `cat "$out/status.json"` 了解任务进度。日志末尾 `DONE fluid22_pair` 表示本次队列全部成功。看到 `INCOMPLETE` 时先查报错。
 4. 断线或进程中断后可再次运行 `bash fluid22_pair/start.sh --background`。复用完成的结果和上个完整轮次的训练状态。若只需一套，使用 `bash fluid22_pair/start.sh --background --only weld` 或 `--only fluid`。同一时间只开一个队列。请勿在运行中修改代码、权重或数据。
@@ -26,7 +32,7 @@ tail -n 60 -f "$out/run.log"
 
 - 复用 Fluid19 原始整帧。熔池训练使用修复面及原输入索引，验证和测试直接读原 H5。流体读三个 `*_full_boundary_2048_8192_v1` 文件夹，校验样本顺序、输入索引和划分。没有引入额外场景、历史补帧、置信度或流体专用损失。
 - 输入 2,048 点，固定评分输出 8,192 点。网络前的坐标变换只从输入求包围盒中心与最大边长，三轴共用一个比例。预测会逆变换回原评测坐标。验证、测试推理接口均不接收参考点云。
-- 默认沿用 Fluid19 主网的 100 轮与每 5 轮完整验证。单卡 FP32，每批 2 帧，保留尾批。只按已有 `point_scores` 的双向平方 CD × 1,000 选最低值，同分取较早轮次。两网各用自己的训练损失。任何不能完整验证的轮次都不能入选，未达要求时记录 `epochs.csv` 的 issue。所有轮次都不合格则停止该任务，不测试。
+- 默认沿用 Fluid19 主网的 100 轮与每 5 轮完整验证。单卡 FP32，OUNet 每批 4 帧，SPU-IMR 每批 8 帧，保留尾批。只按已有 `point_scores` 的双向平方 CD × 1,000 选最低值，同分取较早轮次。两网各用自己的训练损失。任何不能完整验证的轮次都不能入选，未达要求时记录 `epochs.csv` 的 issue。所有轮次都不合格则停止该任务，不测试。
 - 每轮原子更新 `last.pth`，包含优化器、学习率状态、历史和最佳验证明细。另存 `best.pth` 的选优权重。检查点写入前给根分区保留 2 GiB，再为临时文件估留空间。训练数据仅在内存中复用，不另写整套数据。
 
 ## 两个适配器
@@ -38,7 +44,7 @@ tail -n 60 -f "$out/run.log"
 ## 查看结果
 
 ```bash
-out=compare/phys-liquid-runs/fluid22-pair-v1
+out=compare/phys-liquid-runs/fluid22-pair-v2
 cat "$out"/{weld,fluid}/summary.csv
 cat "$out"/{weld,fluid}/{OUNet,SPU-IMR}/selection.json
 ```

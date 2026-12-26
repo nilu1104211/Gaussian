@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import shutil
 import time
 from pathlib import Path
@@ -18,8 +19,12 @@ from .data import Frames
 from .sampling import gpu_fps
 
 HERE = Path(__file__).resolve().parent
-MODELS = {"OUNet": ("upsample-clean-master", 2, 42), "SPU-IMR": ("spu-imr-main", 2, 2024)}
-OUT = ROOT/"compare/phys-liquid-runs/fluid22-pair-v1"
+MODELS = {"OUNet": ("upsample-clean-master", 4, 42), "SPU-IMR": ("spu-imr-main", 8, 2024)}
+OUT = ROOT/"compare/phys-liquid-runs/fluid22-pair-v2"
+# A v1 launcher can outlive a git pull and import the new worker for its next job.
+if os.environ.get("FLUID22_LOCK") == "8" and not (
+        (OUT/".queue.lock").is_file() and os.path.samefile(8, OUT/".queue.lock")):
+    raise RuntimeError("The queue holds a different run's lock. Restart with fluid22_pair/start.sh.")
 ROOTS = {"weld": ROOT.parent/"weld5c_v1", "fluid": ROOT.parent/"fluid_resampling/processed"}
 PROTOCOL = "fluid22-original-splits-v1"
 
