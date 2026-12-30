@@ -1,0 +1,8 @@
+# CUDA extensions only (scdata-v3, Linux x86_64, CPython 3.10, torch 2.5.1+cu121).
+# Install torch-geometric==2.6.1 with dependencies separately, as in README.md.
+--no-index
+--find-links https://data.pyg.org/whl/torch-2.5.1+cu121.html
+--only-binary :all:
+torch-cluster==1.6.3+pt25cu121 --hash=sha256:b94731f1de52e1e3fd0471bf57b2c1bd8cad5f4ef6a8805a646b30662f353e84
+torch-scatter==2.1.2+pt25cu121 --hash=sha256:9092d9be413ec773dc980904b47a709b2a256b2241bcef7ebc81e70e52d67a56
+torch-sparse==0.6.18+pt25cu121 --hash=sha256:f03f644ce5eb17e11f91da05172b9963df66247fa6880558be88c26895c0bc92
